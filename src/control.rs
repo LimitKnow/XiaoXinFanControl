@@ -1,6 +1,6 @@
 use crate::{
     guard::Guard,
-    hardware::{Hardware, Reading, MAX_RPM, MIN_RPM},
+    hardware::{Hardware, NamedMutex, Reading, MAX_RPM, MIN_RPM},
     sensors::{SensorMonitor, Temperatures},
 };
 use serde::{Deserialize, Serialize};
@@ -10,8 +10,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub enum Mode {
+    #[default]
     Automatic,
     Manual,
     Curve,
@@ -27,12 +28,18 @@ pub struct Point {
 pub struct Settings {
     pub manual: [u32; 2],
     pub curve: Vec<Point>,
+    #[serde(default)]
+    pub resume_on_launch: bool,
+    #[serde(default)]
+    pub last_mode: Mode,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             manual: [3500, 3700],
+            resume_on_launch: false,
+            last_mode: Mode::Automatic,
             curve: vec![
                 Point {
                     temp: 40,
@@ -51,7 +58,7 @@ impl Default for Settings {
                     rpm: [5800, 5900],
                 },
                 Point {
-                    temp: 90,
+                    temp: 88,
                     rpm: [6800, 6900],
                 },
             ],
@@ -71,14 +78,22 @@ fn valid_targets(rpm: [u32; 2]) -> Result<(), String> {
     Ok(())
 }
 
+pub const MAX_CURVE_TEMP: i32 = 89;
+const CPU_TRIP: f32 = 90.;
+const GPU_TRIP: f32 = 85.;
+
 fn valid_curve(points: &[Point]) -> Result<(), String> {
+    validate_curve_range(points, MAX_CURVE_TEMP)
+}
+
+fn validate_curve_range(points: &[Point], maximum: i32) -> Result<(), String> {
     if !(2..=12).contains(&points.len()) {
         return Err("温控曲线需要 2–12 个点".into());
     }
     for point in points {
         valid_targets(point.rpm)?;
-        if !(20..=100).contains(&point.temp) {
-            return Err("曲线温度须在 20–100 °C 之间".into());
+        if !(20..=maximum).contains(&point.temp) {
+            return Err(format!("曲线温度须在 20–{maximum} °C 之间"));
         }
     }
     for pair in points.windows(2) {
@@ -107,6 +122,86 @@ fn target_at(points: &[Point], temperature: f32) -> [u32; 2] {
     points[points.len() - 1].rpm
 }
 
+// Versions through 1.1.x accepted points through 100 °C. Crop only the
+// unreachable part, sampling the old line at the new endpoint.
+fn migrate_curve(points: &mut Vec<Point>) -> Result<(), String> {
+    validate_curve_range(points, 100)?;
+    if points.last().is_some_and(|p| p.temp > MAX_CURVE_TEMP) {
+        let end_rpm = target_at(points, MAX_CURVE_TEMP as f32);
+        points.retain(|p| p.temp < MAX_CURVE_TEMP);
+        if points.is_empty() {
+            points.push(Point {
+                temp: 20,
+                rpm: end_rpm,
+            });
+        }
+        points.push(Point {
+            temp: MAX_CURVE_TEMP,
+            rpm: end_rpm,
+        });
+    }
+    valid_curve(points)
+}
+
+#[derive(Default)]
+struct CurveResponse {
+    held: Option<f32>,
+    falling_since: Option<Instant>,
+}
+
+impl CurveResponse {
+    fn temperature(&mut self, sample: f32, now: Instant) -> f32 {
+        let held = self.held.unwrap_or(sample);
+        let next = if sample >= held {
+            self.falling_since = None;
+            sample
+        } else if sample <= held - 2.0 {
+            let since = *self.falling_since.get_or_insert(now);
+            if now.duration_since(since) >= Duration::from_secs(5) {
+                self.falling_since = None;
+                sample
+            } else {
+                held
+            }
+        } else {
+            self.falling_since = None;
+            held
+        };
+        self.held = Some(next);
+        next
+    }
+}
+
+fn hot(temps: Temperatures) -> bool {
+    temps.cpu_c.is_some_and(|t| t >= CPU_TRIP) || temps.gpu_c.is_some_and(|t| t >= GPU_TRIP)
+}
+
+struct ThermalPause {
+    curve: Vec<Point>,
+    cool_since: Option<Instant>,
+    last_sample: Option<Instant>,
+}
+
+impl ThermalPause {
+    fn can_resume(&mut self, temps: Temperatures, now: Instant) -> bool {
+        if self
+            .last_sample
+            .replace(now)
+            .is_some_and(|previous| now.duration_since(previous) > Duration::from_secs(3))
+        {
+            self.cool_since = None;
+        }
+        let cool = temps.control_c().is_some()
+            && temps.cpu_c.is_some_and(|t| t <= CPU_TRIP - 5.)
+            && (temps.gpu_c.is_some_and(|t| t <= GPU_TRIP - 5.) || temps.gpu_standby);
+        if !cool {
+            self.cool_since = None;
+            return false;
+        }
+        now.duration_since(*self.cool_since.get_or_insert(now)) >= Duration::from_secs(20)
+    }
+}
+
 enum Control {
     Automatic,
     Manual([u32; 2]),
@@ -119,6 +214,8 @@ pub struct Controller {
     monitor: SensorMonitor,
     control: Control,
     slow_since: [Option<Instant>; 2],
+    response: CurveResponse,
+    paused: Option<ThermalPause>,
     pub mode: Mode,
     pub status: String,
     pub reading: Option<Reading>,
@@ -134,6 +231,8 @@ impl Controller {
             monitor: SensorMonitor::start(),
             control: Control::Automatic,
             slow_since: [None; 2],
+            response: CurveResponse::default(),
+            paused: None,
             mode: Mode::Automatic,
             status: "正在连接本机风扇".into(),
             reading: None,
@@ -147,6 +246,9 @@ impl Controller {
     fn refresh(&mut self) -> Result<Reading, String> {
         self.temps = self.monitor.latest();
         let result = (|| {
+            if let Some(guard) = self.guard.as_mut() {
+                return guard.read();
+            }
             if self.hw.is_none() {
                 self.hw = Some(Hardware::open()?)
             }
@@ -161,7 +263,7 @@ impl Controller {
 
     fn safe_temperature(&self) -> Result<f32, String> {
         let temperature = self.temps.control_c().ok_or("CPU 或 GPU 温度暂时不可用")?;
-        if self.temps.cpu_c.unwrap() >= 90. || self.temps.gpu_c.unwrap() >= 85. {
+        if hot(self.temps) {
             return Err("达到保护温度（CPU 90 °C 或 GPU 85 °C）".into());
         }
         Ok(temperature)
@@ -187,12 +289,26 @@ impl Controller {
         } else {
             guard.ping()?;
         }
+        self.hw = None; // The guard now owns the single active EC handle.
         self.applied = target;
         Ok(())
     }
 
     pub fn tick(&mut self) {
         let checked = self.refresh().and_then(|reading| {
+            if let Some(pause) = self.paused.as_mut() {
+                let healthy_fans = (0..2).all(|i| reading.rpm[i] >= reading.firmware[i] * 65 / 100);
+                if reading.manual || self.temps.control_c().is_none() || !healthy_fans {
+                    self.paused = None;
+                    self.status = if reading.manual { "检测到外部手动控制，取消曲线恢复" }
+                        else if !healthy_fans { "风扇未达到固件预期转速，已取消曲线恢复" }
+                        else { "温度暂时不可用，已取消曲线恢复" }.into();
+                } else if pause.can_resume(self.temps, Instant::now()) {
+                    let paused = self.paused.take().unwrap();
+                    self.apply(Control::Curve(paused.curve))?;
+                }
+                return Ok(());
+            }
             if matches!(self.control, Control::Automatic) {
                 if self.status == "正在连接本机风扇" || self.status.starts_with("连接失败")
                 {
@@ -201,6 +317,20 @@ impl Controller {
                     } else {
                         "固件自动调速".into()
                     };
+                }
+                return Ok(());
+            }
+            if matches!(self.control, Control::Curve(_)) && hot(self.temps)
+                && self.temps.control_c().is_some() && reading.manual {
+                let Control::Curve(curve) = std::mem::replace(&mut self.control, Control::Automatic) else { unreachable!() };
+                let healthy_fans = self.slow_since.iter().all(Option::is_none)
+                    && (0..2).all(|i| reading.rpm[i] >= self.applied[i] * 65 / 100);
+                self.release().map_err(|e| format!("高温保护，无法确认固件接管：{e}"))?;
+                if healthy_fans {
+                    self.paused = Some(ThermalPause {curve, cool_since: None, last_sample: None});
+                    self.status = "高温保护：固件调速中；CPU ≤ 85 °C、GPU ≤ 80 °C 或待机，持续 20 秒后恢复曲线".into();
+                } else {
+                    self.status = "高温保护：风扇未达到预期转速，保持固件自动调速".into();
                 }
                 return Ok(());
             }
@@ -220,13 +350,14 @@ impl Controller {
             }
             let desired = match &self.control {
                 Control::Manual(rpm) => *rpm,
-                Control::Curve(points) => target_at(points, temperature),
+                Control::Curve(points) => target_at(points, self.response.temperature(temperature, Instant::now())),
                 Control::Automatic => unreachable!(),
             };
             self.write(desired, reading)
         });
         if let Err(error) = checked {
             if self.mode == Mode::Automatic {
+                self.paused = None;
                 self.status = format!("连接失败：{error}");
             } else {
                 self.stop_after_error(&error);
@@ -255,6 +386,11 @@ impl Controller {
             }
             return Err(error);
         }
+        self.response = CurveResponse {
+            held: Some(temperature),
+            falling_since: None,
+        };
+        self.slow_since = [None; 2];
         self.control = control;
         self.mode = mode;
         self.status = status.into();
@@ -263,14 +399,18 @@ impl Controller {
 
     pub fn apply_manual(&mut self, rpm: [u32; 2]) -> Result<(), String> {
         valid_targets(rpm)?;
+        self.paused = None;
         self.apply(Control::Manual(rpm))
     }
     pub fn apply_curve(&mut self, curve: &[Point]) -> Result<(), String> {
         valid_curve(curve)?;
+        self.paused = None;
         self.apply(Control::Curve(curve.to_vec()))
     }
 
     fn release(&mut self) -> Result<(), String> {
+        self.paused = None;
+        self.response = CurveResponse::default();
         self.control = Control::Automatic;
         self.mode = Mode::Automatic;
         self.applied = [0; 2];
@@ -317,7 +457,27 @@ impl Controller {
             .join("settings.json"))
     }
 
-    pub fn save(settings: &Settings) -> Result<(), String> {
+    #[cfg(feature = "gui")]
+    pub fn save_user_settings(settings: &Settings) -> Result<(), String> {
+        let mutex = NamedMutex::open(r"Local\XiaoXinFanControl_Settings_v1")?;
+        let _lock = mutex.lock()?;
+        let mut updated = settings.clone();
+        updated.last_mode = Self::load().map_or(Mode::Automatic, |stored| stored.last_mode);
+        Self::write_settings(&updated)
+    }
+
+    pub fn record_last_mode(mode: Mode) -> Result<(), String> {
+        let mutex = NamedMutex::open(r"Local\XiaoXinFanControl_Settings_v1")?;
+        let _lock = mutex.lock()?;
+        let mut settings = Self::load()?;
+        if settings.last_mode == mode {
+            return Ok(());
+        }
+        settings.last_mode = mode;
+        Self::write_settings(&settings)
+    }
+
+    fn write_settings(settings: &Settings) -> Result<(), String> {
         valid_targets(settings.manual)?;
         valid_curve(&settings.curve)?;
         let path = Self::settings_path()?;
@@ -336,10 +496,10 @@ impl Controller {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Settings::default()),
             Err(err) => return Err(format!("读取配置失败：{err}")),
         };
-        let settings: Settings =
+        let mut settings: Settings =
             serde_json::from_slice(&bytes).map_err(|e| format!("配置格式错误：{e}"))?;
         valid_targets(settings.manual)?;
-        valid_curve(&settings.curve)?;
+        migrate_curve(&mut settings.curve)?;
         Ok(settings)
     }
 }
@@ -373,6 +533,82 @@ mod tests {
         assert_eq!(target_at(&points, 30.), [2000, 2400]);
         assert_eq!(target_at(&points, 49.), [2800, 3300]);
         assert_eq!(target_at(&points, 70.), [3800, 4400]);
+    }
+
+    #[test]
+    fn curve_rises_immediately_and_filters_brief_or_small_decreases() {
+        let start = Instant::now();
+        let t = |seconds| start + Duration::from_secs(seconds);
+        let mut filter = CurveResponse::default();
+        assert_eq!(filter.temperature(60., t(0)), 60.);
+        assert_eq!(filter.temperature(67., t(1)), 67.);
+        assert_eq!(filter.temperature(66., t(2)), 67.);
+        assert_eq!(filter.temperature(64., t(3)), 67.);
+        assert_eq!(filter.temperature(66., t(5)), 67.);
+        assert_eq!(filter.temperature(63., t(8)), 67.);
+        assert_eq!(filter.temperature(63., t(13)), 63.);
+        assert_eq!(filter.temperature(70., t(14)), 70.);
+    }
+
+    #[test]
+    fn legacy_curve_and_settings_keep_reachable_targets_and_default_to_no_resume() {
+        let raw = r#"{"manual":[3500,3700],"curve":[{"temp":80,"rpm":[4500,5000]},{"temp":95,"rpm":[6000,6500]}]}"#;
+        let mut old: Settings = serde_json::from_str(raw).unwrap();
+        assert!(!old.resume_on_launch);
+        assert_eq!(old.last_mode, Mode::Automatic);
+        let original = old.curve.clone();
+        migrate_curve(&mut old.curve).unwrap();
+        assert_eq!(old.curve.last().unwrap().temp, MAX_CURVE_TEMP);
+        assert_eq!(target_at(&old.curve, 89.), target_at(&original, 89.));
+        assert_eq!(target_at(&old.curve, 83.), target_at(&original, 83.));
+        let mut high = vec![
+            Point {
+                temp: 95,
+                rpm: [4500, 5000],
+            },
+            Point {
+                temp: 100,
+                rpm: [5000, 6000],
+            },
+        ];
+        migrate_curve(&mut high).unwrap();
+        assert_eq!(target_at(&high, 82.), [4500, 5000]);
+    }
+
+    #[test]
+    fn thermal_handoff_keeps_hard_trip_and_waits_for_uninterrupted_cool_samples() {
+        let temps = |cpu, gpu| Temperatures {
+            cpu_c: Some(cpu),
+            gpu_c: Some(gpu),
+            gpu_standby: false,
+        };
+        assert!(hot(temps(90., 60.)));
+        assert!(hot(temps(70., 85.)));
+        assert!(!hot(temps(89.9, 84.9)));
+        let mut pause = ThermalPause {
+            curve: vec![],
+            cool_since: None,
+            last_sample: None,
+        };
+        let start = Instant::now();
+        let t = |seconds| start + Duration::from_secs(seconds);
+        assert!(!pause.can_resume(temps(84., 79.), t(0)));
+        assert!(!pause.can_resume(temps(84., 79.), t(30))); // sleep or polling delay
+        for i in 31..40 {
+            assert!(!pause.can_resume(temps(84., 79.), t(i)));
+        }
+        assert!(!pause.can_resume(temps(84., 82.), t(40))); // recovery hysteresis
+        for i in 41..61 {
+            assert!(!pause.can_resume(temps(84., 79.), t(i)));
+        }
+        assert!(pause.can_resume(temps(84., 79.), t(61)));
+        assert!(!pause.can_resume(
+            Temperatures {
+                cpu_c: Some(70.),
+                ..Default::default()
+            },
+            t(62)
+        ));
     }
 
     #[test]

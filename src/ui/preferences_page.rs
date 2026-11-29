@@ -4,14 +4,14 @@ use eframe::egui::{
 };
 
 use super::{
-    panel, FanApp, ERROR, ERROR_CONTAINER, INK, MUTED, PRIMARY, PRIMARY_CONTAINER, RULE,
-    SURFACE_CONTAINER,
+    panel, FanApp, BODY_TEXT, ERROR, ERROR_CONTAINER, HEADING_TEXT, INK, MUTED, PRIMARY,
+    PRIMARY_CONTAINER, RULE, SECTION_TEXT, SMALL_TEXT, SURFACE_CONTAINER,
 };
 use crate::{startup, window_preferences::WindowPreferences};
 
 impl FanApp {
     pub(super) fn settings(&mut self, ui: &mut egui::Ui) {
-        ui.heading(RichText::new("设置").size(26.0).color(INK));
+        ui.heading(RichText::new("设置").size(HEADING_TEXT).color(INK));
 
         panel().show(ui, |ui| {
             section_title(ui, "开机启动");
@@ -52,7 +52,7 @@ impl FanApp {
                     ui.spinner();
                     ui.label(
                         RichText::new("正在读取或更新启动设置…")
-                            .size(13.0)
+                            .size(SMALL_TEXT)
                             .color(MUTED),
                     );
                 });
@@ -66,11 +66,39 @@ impl FanApp {
         });
 
         panel().show(ui, |ui| {
+            section_title(ui, "调速偏好");
+            if switch_row(
+                ui,
+                "启动时恢复上次调速模式",
+                "后台启动后检查温度与风扇，再用已保存的配置恢复上次模式。",
+                self.draft.resume_on_launch,
+                !self.controller.pending(),
+            ) {
+                let enabled = !self.draft.resume_on_launch;
+                // A settings-page toggle must not implicitly commit an unsaved curve.
+                let save = self.controller.load().and_then(|mut stored| {
+                    stored.resume_on_launch = enabled;
+                    self.controller.save(&stored)
+                });
+                match save {
+                    Ok(()) => {
+                        self.draft.resume_on_launch = enabled;
+                        self.resume_error = None;
+                    }
+                    Err(error) => self.resume_error = Some(error),
+                }
+            }
+            if let Some(error) = &self.resume_error {
+                error_notice(ui, error);
+            }
+        });
+
+        panel().show(ui, |ui| {
             section_title(ui, "窗口行为");
             if switch_row(
                 ui,
                 "最小化到系统托盘",
-                "点击最小化时将窗口收起到托盘，当前调速继续运行。",
+                "最小化时关闭面板，从托盘重新打开。后台继续调速。",
                 self.window_preferences.minimize_to_tray,
                 true,
             ) {
@@ -81,18 +109,16 @@ impl FanApp {
                     Ok(()) => {
                         self.window_preferences = next;
                         self.window_preferences_error = None;
-                        if !next.minimize_to_tray {
-                            self.window_tray = None;
-                            self.tray_error = None;
-                        }
                     }
                     Err(error) => self.window_preferences_error = Some(error),
                 }
             }
-            for error in [&self.window_preferences_error, &self.tray_error]
-                .into_iter()
-                .flatten()
-            {
+            ui.label(
+                RichText::new("从托盘菜单退出程序，会将两颗风扇交还固件。")
+                    .small()
+                    .color(MUTED),
+            );
+            if let Some(error) = &self.window_preferences_error {
                 error_notice(ui, error);
             }
         });
@@ -100,7 +126,7 @@ impl FanApp {
 }
 
 fn section_title(ui: &mut egui::Ui, title: &str) {
-    ui.label(RichText::new(title).size(18.0).strong().color(INK));
+    ui.label(RichText::new(title).size(SECTION_TEXT).strong().color(INK));
     ui.add_space(1.0);
 }
 
@@ -109,13 +135,13 @@ fn switch_row(ui: &mut egui::Ui, title: &str, description: &str, on: bool, enabl
     let label_width = (width - 76.0).max(16.0);
     let title_text = ui.painter().layout(
         title.to_owned(),
-        FontId::proportional(15.0),
+        FontId::proportional(BODY_TEXT),
         if enabled { INK } else { MUTED },
         label_width,
     );
     let detail_text = ui.painter().layout(
         description.to_owned(),
-        FontId::proportional(13.0),
+        FontId::proportional(SMALL_TEXT),
         MUTED,
         label_width,
     );
@@ -168,6 +194,6 @@ fn error_notice(ui: &mut egui::Ui, error: &str) {
         .corner_radius(12)
         .inner_margin(Margin::symmetric(10, 7))
         .show(ui, |ui| {
-            ui.label(RichText::new(error).size(13.0).color(ERROR));
+            ui.label(RichText::new(error).size(SMALL_TEXT).color(ERROR));
         });
 }

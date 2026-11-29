@@ -1,12 +1,18 @@
 mod control;
+mod daemon;
 mod engine;
+#[cfg(feature = "gui")]
 mod font;
 mod guard;
 mod hardware;
+mod ipc;
 mod sensors;
+#[cfg(feature = "gui")]
 mod startup;
 mod tray;
+#[cfg(feature = "gui")]
 mod ui;
+#[cfg(feature = "gui")]
 mod window_preferences;
 
 #[link(name = "user32")]
@@ -19,6 +25,7 @@ extern "system" {
     ) -> i32;
 }
 
+#[cfg(feature = "gui")]
 pub fn run() {
     let mut args = std::env::args_os().skip(1);
     match args.next().as_deref().and_then(|arg| arg.to_str()) {
@@ -34,6 +41,38 @@ pub fn run() {
         #[cfg(feature = "live-verification")]
         Some("--verify-startup") => verify_startup(args.next()),
         #[cfg(feature = "live-verification")]
+        Some("--verify-ipc") => {
+            let result = (|| -> Result<(), String> {
+                let pid = args
+                    .next()
+                    .and_then(|arg| arg.to_str()?.parse().ok())
+                    .ok_or("需要后台进程编号")?;
+                let output = args.next().ok_or("需要诊断文件路径")?;
+                let mut reply =
+                    ipc::call(pid, &engine::Request::Snapshot).map_err(|err| err.to_string())?;
+                if args.next().as_deref().and_then(|arg| arg.to_str()) == Some("--manual-test") {
+                    let snapshot = reply.snapshot.as_ref().ok_or("后台尚无读数")?;
+                    let reading = snapshot.reading.ok_or("风扇暂时不可读取")?;
+                    if snapshot.mode != control::Mode::Automatic
+                        || reading.manual
+                        || reading.rpm[0].max(reading.firmware[0]) > 3800
+                        || reading.rpm[1].max(reading.firmware[1]) > 4200
+                        || !snapshot.temps.control_c().is_some_and(|temp| temp < 84.)
+                    {
+                        return Err("当前读数超出短时调速验收范围".into());
+                    }
+                    reply = ipc::call(pid, &engine::Request::Manual([3800, 4200]))
+                        .map_err(|err| err.to_string())?;
+                    reply.result.clone()?;
+                }
+                let snapshot = serde_json::to_vec_pretty(&reply).map_err(|err| err.to_string())?;
+                std::fs::write(output, snapshot).map_err(|err| err.to_string())
+            })();
+            if result.is_err() {
+                std::process::exit(1);
+            }
+        }
+        #[cfg(feature = "live-verification")]
         Some("--verify-layout") => {
             let result = (|| -> Result<(), String> {
                 let view = args
@@ -48,34 +87,49 @@ pub fn run() {
                 };
                 let size = [dimension()?, dimension()?];
                 let output = args.next().ok_or("需要截图路径")?;
-                ui::verify_layout(engine::Engine::new()?, &view, size, output.into())
+                ui::verify_layout(engine::Panel::preview(), &view, size, output.into())
             })();
             if result.is_err() {
                 std::process::exit(1);
             }
         }
-        #[cfg(feature = "live-verification")]
-        Some("--verify-tray") => {
+        Some("--panel") => {
             let result = (|| {
-                let _instance =
-                    tray::Instance::acquire(false, false)?.ok_or("请先关闭其他小新风扇控制窗口")?;
-                let path = args.next().ok_or("需要诊断文件路径")?;
-                ui::verify_tray(engine::Engine::new()?, path.into())
+                let daemon_pid = args
+                    .next()
+                    .and_then(|value| value.to_str()?.parse::<u32>().ok())
+                    .filter(|pid| *pid != 0)
+                    .ok_or("需要有效的后台进程编号")?;
+                ui::run(engine::Panel::connect(daemon_pid)?)
             })();
-            if result.is_err() {
-                std::process::exit(1);
+            if let Err(error) = result {
+                show_error(&error);
             }
         }
         command => {
-            if let Err(error) = run_app(command == Some("--tray")) {
-                let message: Vec<u16> = error.encode_utf16().chain([0]).collect();
-                let title: Vec<u16> = "小新风扇控制".encode_utf16().chain([0]).collect();
-                unsafe {
-                    MessageBoxW(std::ptr::null_mut(), message.as_ptr(), title.as_ptr(), 0x10);
-                }
+            if let Err(error) = daemon::launch(command == Some("--tray")) {
+                show_error(&error);
             }
         }
     }
+}
+
+pub fn run_daemon() {
+    let command = std::env::args().nth(1);
+    if command.as_deref() == Some("--guard") {
+        if let Err(error) = guard::serve() {
+            println!("{}", error.replace(['\r', '\n'], " "));
+            std::process::exit(1);
+        }
+    } else if let Err(error) = daemon::run(command.as_deref() == Some("--tray")) {
+        show_error(&error);
+    }
+}
+
+fn show_error(error: &str) {
+    let message: Vec<u16> = error.encode_utf16().chain([0]).collect();
+    let title: Vec<u16> = "小新风扇控制".encode_utf16().chain([0]).collect();
+    unsafe { MessageBoxW(std::ptr::null_mut(), message.as_ptr(), title.as_ptr(), 0x10) };
 }
 
 #[cfg(feature = "live-verification")]
@@ -103,28 +157,18 @@ fn verify_startup(path: Option<std::ffi::OsString>) {
     }
 }
 
-fn run_app(tray_only: bool) -> Result<(), String> {
-    let Some(instance) = tray::Instance::acquire(false, tray_only)? else {
-        return Ok(());
-    };
-    if tray_only {
-        match instance.wait_in_tray() {
-            Ok(false) => return Ok(()),
-            Ok(true) => {}
-            // An unavailable notification area must leave a usable window.
-            Err(_) => {}
-        }
-    }
-    ui::run(engine::Engine::new()?)
-}
-
+#[cfg(feature = "gui")]
 fn window_icon() -> std::sync::Arc<eframe::egui::IconData> {
-    std::sync::Arc::new(
-        eframe::icon_data::from_png_bytes(include_bytes!("../assets/fan-app.png"))
-            .expect("embedded application icon"),
-    )
+    const SIZE: usize = 64;
+    const PIXELS: &[u8; 4 * SIZE * SIZE] = include_bytes!("../assets/fan-app.rgba");
+    std::sync::Arc::new(eframe::egui::IconData {
+        rgba: PIXELS.to_vec(),
+        width: SIZE as u32,
+        height: SIZE as u32,
+    })
 }
 
+#[cfg(feature = "gui")]
 fn diagnostic(path: Option<std::ffi::OsString>, verify: bool) {
     use std::io::Write;
     let result = (|| -> Result<(), String> {

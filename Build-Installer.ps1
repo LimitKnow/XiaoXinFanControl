@@ -56,16 +56,20 @@ try {
         '--remap-path-prefix', "$targetDir=/build/XiaoXinFanControl")
     $env:RUSTFLAGS = $null
     $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1F
-    & cargo @cargoArgs
-    if ($LASTEXITCODE) { throw "Rust build failed ($LASTEXITCODE)." }
+    & cargo @cargoArgs --bin xiaoxin-fan --features gui
+    if ($LASTEXITCODE) { throw "Panel build failed ($LASTEXITCODE)." }
+    & cargo @cargoArgs --bin xiaoxin-fan-daemon
+    if ($LASTEXITCODE) { throw "Background build failed ($LASTEXITCODE)." }
 } finally {
     $env:RUSTFLAGS = $previousFlags
     $env:CARGO_ENCODED_RUSTFLAGS = $previousEncodedFlags
 }
 $app = Resolve-Path -LiteralPath (Join-Path $targetDir 'x86_64-pc-windows-msvc\release\xiaoxin-fan.exe')
+$daemon = Resolve-Path -LiteralPath (Join-Path $targetDir 'x86_64-pc-windows-msvc\release\xiaoxin-fan-daemon.exe')
 Assert-X64 $app.Path
+Assert-X64 $daemon.Path
 $script = Join-Path $PSScriptRoot 'installer\XiaoXinFanControl.iss'
-$argsList = @("/DPackageVersion=$version", "/DPayloadPath=$($app.Path)")
+$argsList = @("/DPackageVersion=$version", "/DPayloadPath=$($app.Path)", "/DDaemonPayloadPath=$($daemon.Path)")
 if ($BuildQa) {
     if (!$OutputPath) { $OutputPath = 'target\installer-qa' }
     $argsList += '/DSetupQA'

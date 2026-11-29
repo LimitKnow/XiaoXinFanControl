@@ -4,6 +4,9 @@
 #ifndef PayloadPath
   #error PayloadPath must be passed by Build-Installer.ps1
 #endif
+#ifndef DaemonPayloadPath
+  #error DaemonPayloadPath must be passed by Build-Installer.ps1
+#endif
 
 #ifdef SetupQA
   #define ProductKey "XiaoXinFanControl-SetupQA"
@@ -56,6 +59,7 @@ Name: "pawnio"; Description: "从官方来源下载并安装 PawnIO 2.2.0 驱动
 
 [Files]
 Source: "{#PayloadPath}"; DestDir: "{app}"; DestName: "XiaoXinFanControl.exe"; Flags: ignoreversion
+Source: "{#DaemonPayloadPath}"; DestDir: "{app}"; DestName: "XiaoXinFanControlDaemon.exe"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\THIRD-PARTY.txt"; DestDir: "{app}\assets"; Flags: ignoreversion
@@ -79,6 +83,7 @@ Filename: "{app}\XiaoXinFanControl.exe"; Description: "打开小新风扇控制"
 [Code]
 const
   AppExe = 'XiaoXinFanControl.exe';
+  DaemonExe = 'XiaoXinFanControlDaemon.exe';
   PawnIOUrl = 'https://github.com/namazso/PawnIO.Setup/releases/download/2.2.0/PawnIO_setup.exe';
   PawnIOHash = '1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032';
 
@@ -162,7 +167,8 @@ begin
     Exit;
   end;
   if HasReparseAncestor(At) or
-    IsReparsePoint(AddBackslash(At) + AppExe) then begin
+    IsReparsePoint(AddBackslash(At) + AppExe) or
+    IsReparsePoint(AddBackslash(At) + DaemonExe) then begin
     Result := '请选择没有重定向或链接的 Program Files 目录。';
     Exit;
   end;

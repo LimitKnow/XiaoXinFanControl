@@ -9,12 +9,6 @@ fn main() {
     println!("cargo:rerun-if-env-changed=WindowsSdkVerBinPath");
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let manifest = root.join("windows.manifest");
-    println!("cargo:rustc-link-arg-bin=xiaoxin-fan=/MANIFEST:EMBED");
-    println!("cargo:rustc-link-arg-bin=xiaoxin-fan=/MANIFESTUAC:NO");
-    println!(
-        "cargo:rustc-link-arg-bin=xiaoxin-fan=/MANIFESTINPUT:{}",
-        manifest.display()
-    );
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let icon = root.join("assets").join("fan-app.ico");
     let rc_path = out.join("app.rc");
@@ -87,8 +81,13 @@ END
         .status()
         .expect("start Windows SDK resource compiler (rc.exe)");
     assert!(status.success(), "failed to compile application resources");
-    println!(
-        "cargo:rustc-link-arg-bin=xiaoxin-fan={}",
-        res_path.display()
-    );
+    for target in ["xiaoxin-fan", "xiaoxin-fan-daemon"] {
+        println!("cargo:rustc-link-arg-bin={target}=/MANIFEST:EMBED");
+        println!("cargo:rustc-link-arg-bin={target}=/MANIFESTUAC:NO");
+        println!(
+            "cargo:rustc-link-arg-bin={target}=/MANIFESTINPUT:{}",
+            manifest.display()
+        );
+        println!("cargo:rustc-link-arg-bin={target}={}", res_path.display());
+    }
 }

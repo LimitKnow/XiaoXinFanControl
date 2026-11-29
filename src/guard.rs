@@ -1,4 +1,4 @@
-use crate::hardware::Hardware;
+use crate::hardware::{Hardware, Reading};
 use std::{
     ffi::c_void,
     io::{BufRead, BufReader, Write},
@@ -87,8 +87,16 @@ pub fn serve() -> Result<(), String> {
         let Some(command) = next else { break };
         let args: Vec<_> = command.split_ascii_whitespace().collect();
         let result = match args.as_slice() {
-            ["PING"] => Ok(()),
-            ["AUTO"] => recover(&mut hw).map(|()| armed = false),
+            ["PING"] => Ok("OK".into()),
+            ["READ"] => hw.read().and_then(|reading| {
+                serde_json::to_string(&reading)
+                    .map(|json| format!("READ {json}"))
+                    .map_err(|error| error.to_string())
+            }),
+            ["AUTO"] => recover(&mut hw).map(|()| {
+                armed = false;
+                "OK".into()
+            }),
             ["SET", first, second] => {
                 let target = first.parse().ok().zip(second.parse().ok());
                 match target {
@@ -98,7 +106,7 @@ pub fn serve() -> Result<(), String> {
                         match hw.set([a, b]) {
                             Ok(()) => {
                                 armed = true;
-                                Ok(())
+                                Ok("OK".into())
                             }
                             Err(error) => {
                                 armed |= hw.needs_release();
@@ -111,14 +119,15 @@ pub fn serve() -> Result<(), String> {
             }
             _ => Err("无效的恢复进程命令".into()),
         };
+        let failed = result.is_err();
         let message = match result {
-            Ok(()) => "OK".to_owned(),
+            Ok(message) => message,
             Err(error) => error.replace(['\r', '\n'], " "),
         };
         if !reply(&message) {
             break;
         }
-        if armed && args.first() == Some(&"SET") && message != "OK" {
+        if armed && matches!(args.first(), Some(&("SET" | "READ"))) && failed {
             break;
         }
     }
@@ -181,6 +190,15 @@ impl Guard {
     pub fn ping(&mut self) -> Result<(), String> {
         self.send("PING")?;
         self.expect("OK")
+    }
+    pub fn read(&mut self) -> Result<Reading, String> {
+        self.send("READ")?;
+        let frame = self
+            .replies
+            .recv_timeout(Duration::from_secs(4))
+            .map_err(|_| "恢复进程无转速读数，已停止接管".to_owned())?;
+        let json = frame.strip_prefix("READ ").ok_or_else(|| frame.clone())?;
+        serde_json::from_str(json).map_err(|error| format!("恢复进程读数无效：{error}"))
     }
     pub fn automatic(&mut self) -> Result<(), String> {
         self.send("AUTO")?;

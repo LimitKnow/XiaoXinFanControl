@@ -86,26 +86,50 @@ impl MappedFont {
     }
 }
 
-fn yahei_path() -> Option<PathBuf> {
+fn fonts_directory() -> Option<PathBuf> {
     let mut directory = [0u16; 260];
     let len = unsafe { GetSystemWindowsDirectoryW(directory.as_mut_ptr(), directory.len() as u32) }
         as usize;
     if len == 0 || len >= directory.len() {
         return None;
     }
-    Some(
-        PathBuf::from(OsString::from_wide(&directory[..len]))
-            .join("Fonts")
-            .join("msyh.ttc"),
-    )
+    Some(PathBuf::from(OsString::from_wide(&directory[..len])).join("Fonts"))
 }
 
-pub fn yahei() -> Option<FontData> {
-    static FONT: OnceLock<Option<MappedFont>> = OnceLock::new();
-    let path = yahei_path()?;
-    if let Some(font) = FONT.get_or_init(|| MappedFont::open(&path)) {
-        return Some(FontData::from_static(font.bytes));
-    }
-    // Preserve Chinese labels if an OS servicing operation prevents mapping.
-    std::fs::read(path).ok().map(FontData::from_owned)
+enum SystemFont {
+    Mapped(MappedFont),
+    Read(Vec<u8>),
+}
+
+pub fn interface_font() -> Result<FontData, String> {
+    static FONT: OnceLock<Option<SystemFont>> = OnceLock::new();
+    let font = FONT.get_or_init(|| {
+        let directory = fonts_directory()?;
+        // Each face covers Chinese labels, Latin units and tabular digits.
+        for name in [
+            "msyh.ttc",
+            "Deng.ttf",
+            "simsun.ttc",
+            "simhei.ttf",
+            "msjh.ttc",
+            "msyhl.ttc",
+        ] {
+            let path = directory.join(name);
+            if let Some(font) = MappedFont::open(&path) {
+                return Some(SystemFont::Mapped(font));
+            }
+            if let Ok(bytes) = std::fs::read(path) {
+                if !bytes.is_empty() {
+                    return Some(SystemFont::Read(bytes));
+                }
+            }
+        }
+        None
+    });
+    let bytes = match font {
+        Some(SystemFont::Mapped(font)) => font.bytes,
+        Some(SystemFont::Read(bytes)) => bytes.as_slice(),
+        None => return Err("无法加载系统中文字体。请在 Windows 可选功能中安装简体中文补充字体。\nInstall Chinese (Simplified) supplemental fonts in Windows Optional Features.".into()),
+    };
+    Ok(FontData::from_static(bytes))
 }

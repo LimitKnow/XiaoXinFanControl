@@ -1,7 +1,6 @@
 mod preferences_page;
 
 use std::{
-    collections::VecDeque,
     sync::mpsc::{self, Receiver, TryRecvError},
     time::{Duration, Instant},
 };
@@ -12,10 +11,9 @@ use eframe::egui::{
 };
 
 use crate::{
-    control::{Mode, Point, Settings},
-    engine::Engine,
+    control::{Mode, Point, Settings, MAX_CURVE_TEMP},
+    engine::{Panel, Sample},
     startup,
-    tray::WindowTray,
     window_preferences::WindowPreferences,
 };
 
@@ -33,11 +31,13 @@ const ERROR_CONTAINER: Color32 = Color32::from_rgb(255, 223, 222);
 const FAN_COLOR: [Color32; 2] = [PRIMARY, SECONDARY];
 const MIN_RPM: u32 = 2000;
 const MAX_RPM: u32 = 7300;
+const SMALL_TEXT: f32 = 13.0;
+const BODY_TEXT: f32 = 15.0;
+const SECTION_TEXT: f32 = 18.0;
+const HEADING_TEXT: f32 = 28.0;
+const RPM_TEXT: f32 = 38.0;
 const TICK_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_CONTENT_WIDTH: f32 = 1040.0;
-
-#[cfg(feature = "live-verification")]
-static TRAY_PROBE: std::sync::OnceLock<(std::path::PathBuf, Instant)> = std::sync::OnceLock::new();
 
 #[cfg(feature = "live-verification")]
 struct LayoutProbe {
@@ -54,7 +54,7 @@ static LAYOUT_PROBE: std::sync::OnceLock<LayoutProbe> = std::sync::OnceLock::new
 
 #[cfg(feature = "live-verification")]
 pub fn verify_layout(
-    controller: Engine,
+    controller: Panel,
     view: &str,
     size: [f32; 2],
     output: std::path::PathBuf,
@@ -78,15 +78,8 @@ pub fn verify_layout(
     run(controller)
 }
 
-#[cfg(feature = "live-verification")]
-pub fn verify_tray(controller: Engine, path: std::path::PathBuf) -> Result<(), String> {
-    TRAY_PROBE
-        .set((path, Instant::now()))
-        .map_err(|_| "已启动托盘验收".to_owned())?;
-    run(controller)
-}
-
-pub fn run(controller: Engine) -> Result<(), String> {
+pub fn run(controller: Panel) -> Result<(), String> {
+    let font = crate::font::interface_font()?;
     let icon = crate::window_icon();
     let app_icon = icon.clone();
     let viewport = egui::ViewportBuilder::default()
@@ -113,7 +106,7 @@ pub fn run(controller: Engine) -> Result<(), String> {
         "小新风扇控制",
         options,
         Box::new(move |cc| {
-            install_style(&cc.egui_ctx);
+            install_style(&cc.egui_ctx, font);
             let icon = cc.egui_ctx.load_texture(
                 "fan-app-icon",
                 egui::ColorImage::from_rgba_unmultiplied(
@@ -131,14 +124,12 @@ pub fn run(controller: Engine) -> Result<(), String> {
     .map_err(|err| format!("启动图形界面失败：{err}"))
 }
 
-fn install_style(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    if let Some(data) = crate::font::yahei() {
-        let key = "Microsoft YaHei".to_owned();
-        fonts.font_data.insert(key.clone(), data.into());
-        for family in [FontFamily::Proportional, FontFamily::Monospace] {
-            fonts.families.entry(family).or_default().push(key.clone());
-        }
+fn install_style(ctx: &egui::Context, font: egui::FontData) {
+    let mut fonts = egui::FontDefinitions::empty();
+    let key = "Windows Chinese UI".to_owned();
+    fonts.font_data.insert(key.clone(), font.into());
+    for family in [FontFamily::Proportional, FontFamily::Monospace] {
+        fonts.families.entry(family).or_default().push(key.clone());
     }
     ctx.set_fonts(fonts);
     let mut style = (*ctx.style()).clone();
@@ -166,19 +157,20 @@ fn install_style(ctx: &egui::Context) {
     style.spacing.button_padding = Vec2::new(14.0, 7.0);
     style
         .text_styles
-        .insert(egui::TextStyle::Body, FontId::proportional(15.0));
+        .insert(egui::TextStyle::Body, FontId::proportional(BODY_TEXT));
     style
         .text_styles
-        .insert(egui::TextStyle::Small, FontId::proportional(12.0));
+        .insert(egui::TextStyle::Small, FontId::proportional(SMALL_TEXT));
     style
         .text_styles
-        .insert(egui::TextStyle::Button, FontId::proportional(15.0));
+        .insert(egui::TextStyle::Button, FontId::proportional(BODY_TEXT));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Monospace, FontId::monospace(BODY_TEXT));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Heading, FontId::proportional(SECTION_TEXT));
     ctx.set_style(style);
-}
-
-struct Sample {
-    at: Instant,
-    rpm: Option<[u32; 2]>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -194,8 +186,7 @@ enum Page {
 }
 
 struct FanApp {
-    window_tray: Option<WindowTray>,
-    controller: Engine,
+    controller: Panel,
     draft: Settings,
     editor: Editor,
     page: Page,
@@ -205,9 +196,9 @@ struct FanApp {
     startup_error: Option<String>,
     window_preferences: WindowPreferences,
     window_preferences_error: Option<String>,
-    tray_error: Option<String>,
     last_tick: Option<Instant>,
-    history: VecDeque<Sample>,
+    pending_message: Option<&'static str>,
+    resume_error: Option<String>,
     feedback: Option<(bool, String)>,
 }
 
@@ -220,21 +211,29 @@ impl FanApp {
             if self.page == Page::Settings {
                 self.run_startup_job(ctx, startup::status);
             } else {
-                // A fixed history checks overlapping lines without modifying the hardware.
-                let now = Instant::now();
-                self.history.extend((1..=58).rev().map(|seconds| Sample {
-                    at: now - Duration::from_secs(seconds),
-                    rpm: Some([
-                        2400 + ((seconds + 3) * 71 % 1200) as u32,
-                        2200 + (seconds * 59 % 1100) as u32,
-                    ]),
-                }));
+                // Layout verification uses a disconnected Panel. Include both RPM traces
+                // and status widths without touching the real controller or requesting IPC.
+                self.controller.status = "布局验收示例".into();
+                self.controller.reading = Some(crate::hardware::Reading {
+                    rpm: [2832, 2617],
+                    firmware: [2800, 2600],
+                    manual: false,
+                });
+                self.controller.temps.cpu_c = Some(46.5);
+                self.controller.temps.gpu_c = Some(41.0);
+                self.controller.history = (0..60)
+                    .rev()
+                    .map(|age| Sample {
+                        age: age as f32,
+                        rpm: Some([2400 + (age + 3) * 71 % 1200, 2200 + age * 59 % 1100]),
+                    })
+                    .collect();
             }
         }
         self
     }
 
-    fn new(controller: Engine, icon: egui::TextureHandle) -> Self {
+    fn new(controller: Panel, icon: egui::TextureHandle) -> Self {
         let (draft, feedback) = match controller.load() {
             Ok(draft) => (draft, None),
             Err(error) => (Settings::default(), Some((false, error))),
@@ -244,7 +243,6 @@ impl FanApp {
             Err(err) => (WindowPreferences::default(), Some(err)),
         };
         Self {
-            window_tray: None,
             controller,
             draft,
             editor: Editor::Manual,
@@ -255,9 +253,9 @@ impl FanApp {
             startup_error: None,
             window_preferences,
             window_preferences_error,
-            tray_error: None,
             last_tick: None,
-            history: VecDeque::new(),
+            pending_message: None,
+            resume_error: None,
             feedback,
         }
     }
@@ -269,21 +267,34 @@ impl FanApp {
         });
     }
 
+    fn queued(&mut self, result: Result<(), String>, message: &'static str) {
+        match result {
+            Ok(()) => {
+                self.pending_message = Some(message);
+                self.feedback = None;
+            }
+            Err(error) => self.feedback = Some((false, error)),
+        }
+    }
+
     fn tick(&mut self, now: Instant) {
+        let interval = if self.controller.pending() {
+            Duration::from_millis(100)
+        } else {
+            TICK_INTERVAL
+        };
         if self
             .last_tick
-            .is_some_and(|last| now.duration_since(last) < TICK_INTERVAL)
+            .is_some_and(|last| now.duration_since(last) < interval)
         {
             return;
         }
         self.controller.tick();
         self.last_tick = Some(now);
-        self.history.push_back(Sample {
-            at: now,
-            rpm: self.controller.reading.as_ref().map(|value| value.rpm),
-        });
-        self.history
-            .retain(|sample| now.duration_since(sample.at) <= Duration::from_secs(60));
+        if let Some(result) = self.controller.take_result() {
+            let message = self.pending_message.take().unwrap_or("后台控制请求已完成");
+            self.notify(result, message);
+        }
     }
 
     fn caption(&mut self, ui: &mut egui::Ui) {
@@ -302,7 +313,7 @@ impl FanApp {
             } else {
                 "最大化"
             },
-            "关闭",
+            "关闭面板，后台继续运行",
         ]
         .into_iter()
         .enumerate()
@@ -357,7 +368,9 @@ impl FanApp {
             };
             if response.clicked() {
                 match index {
-                    0 if self.window_preferences.minimize_to_tray => self.request_tray(),
+                    0 if self.window_preferences.minimize_to_tray => {
+                        ctx.send_viewport_cmd(ViewportCommand::Close)
+                    }
                     0 => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
                     1 => ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized)),
                     _ => ctx.send_viewport_cmd(ViewportCommand::Close),
@@ -379,7 +392,7 @@ impl FanApp {
             Pos2::new(rect.left() + 41.0, rect.center().y),
             Align2::LEFT_CENTER,
             "小新风扇控制",
-            FontId::proportional(17.0),
+            FontId::proportional(SECTION_TEXT),
             INK,
         );
         let drag = Rect::from_min_max(
@@ -401,7 +414,11 @@ impl FanApp {
             for (page, label) in [(Page::Control, "风扇控制"), (Page::Settings, "设置")] {
                 if ui.add(segment(label, self.page == page)).clicked() && self.page != page {
                     self.page = page;
-                    if page == Page::Settings && self.startup_job.is_none() {
+                    if page == Page::Settings
+                        && self.startup.is_none()
+                        && self.startup_job.is_none()
+                        && self.startup_error.is_none()
+                    {
                         self.run_startup_job(ui.ctx(), startup::status);
                     }
                 }
@@ -409,7 +426,7 @@ impl FanApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new("小新 Pro 16ACH 2021  ·  82L5")
-                        .size(12.0)
+                        .size(SMALL_TEXT)
                         .color(MUTED),
                 );
             });
@@ -425,27 +442,24 @@ impl FanApp {
             (Mode::Curve, _) => ("温控曲线", PRIMARY),
         };
         ui.horizontal(|ui| {
-            ui.label(RichText::new("散热控制").size(28.0).strong());
+            ui.label(RichText::new("散热控制").size(HEADING_TEXT).strong());
             ui.add_space(4.0);
             marker(ui, accent);
-            ui.label(RichText::new(mode).size(14.0).strong().color(accent));
+            ui.label(RichText::new(mode).size(BODY_TEXT).strong().color(accent));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .add(tonal_button("恢复固件自动"))
+                    .add_enabled(!self.controller.pending(), tonal_button("恢复固件自动"))
                     .on_hover_text("立即释放两路风扇控制权")
                     .clicked()
                 {
                     let result = self.controller.automatic();
-                    self.notify(result, "已恢复固件自动控制");
+                    self.queued(result, "已恢复固件自动控制");
                 }
             });
         });
         let status = self.controller.status.as_str();
         if !status.is_empty() && status != mode && status != "固件自动调速" {
-            ui.label(RichText::new(status).size(13.0).color(MUTED));
-        }
-        if let Some(error) = &self.tray_error {
-            ui.colored_label(ERROR, error);
+            ui.label(RichText::new(status).size(SMALL_TEXT).color(MUTED));
         }
     }
 
@@ -482,49 +496,6 @@ impl FanApp {
         }
     }
 
-    fn request_tray(&mut self) {
-        let result = self.hide_window_in_tray();
-        self.tray_error = result.err();
-    }
-
-    fn hide_window_in_tray(&mut self) -> Result<(), String> {
-        let tray = match self.window_tray.as_mut() {
-            Some(tray) => tray,
-            None => self.window_tray.insert(WindowTray::start()?),
-        };
-        tray.hide()
-    }
-
-    #[cfg(feature = "live-verification")]
-    fn run_tray_probe(&mut self) {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static DONE: AtomicBool = AtomicBool::new(false);
-        let Some((report, started)) = TRAY_PROBE.get() else {
-            return;
-        };
-        if started.elapsed() < Duration::from_millis(2500) || DONE.swap(true, Ordering::Relaxed) {
-            return;
-        }
-        let result = (|| -> Result<[u32; 2], String> {
-            let reading = self.controller.reading.ok_or("风扇暂时不可读取")?;
-            if reading.manual
-                || reading.rpm[0] > 3500
-                || reading.rpm[1] > 3900
-                || reading.firmware[0] > 3500
-                || reading.firmware[1] > 3900
-            {
-                return Err("基线超出试验范围".into());
-            }
-            self.controller.apply_manual([3800, 4200])?;
-            if let Err(error) = self.hide_window_in_tray() {
-                self.controller.automatic()?;
-                return Err(error);
-            }
-            Ok(self.controller.applied)
-        })();
-        let _ = std::fs::write(report, format!("{result:?}\n"));
-    }
-
     fn fan_card(&self, ui: &mut egui::Ui, fan: usize) {
         let reading = self.controller.reading.as_ref();
         ui.scope(|ui| {
@@ -533,26 +504,26 @@ impl FanApp {
                 marker(ui, FAN_COLOR[fan]);
                 ui.label(
                     RichText::new(format!("风扇 {}", fan + 1))
-                        .size(14.0)
+                        .size(BODY_TEXT)
                         .strong(),
                 );
             });
             ui.horizontal(|ui| {
                 let rpm = reading.map_or_else(|| "—".into(), |r| r.rpm[fan].to_string());
-                ui.label(RichText::new(rpm).size(38.0).strong());
-                ui.label(RichText::new("RPM").size(13.0).color(MUTED));
+                ui.label(RichText::new(rpm).size(RPM_TEXT).strong());
+                ui.label(RichText::new("RPM").size(SMALL_TEXT).color(MUTED));
             });
             let firmware = reading.map_or_else(|| "—".into(), |r| r.firmware[fan].to_string());
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(format!("固件目标 {firmware} RPM"))
-                        .size(13.0)
+                        .size(SMALL_TEXT)
                         .color(MUTED),
                 );
                 if self.controller.mode != Mode::Automatic && reading.is_some() {
                     ui.label(
                         RichText::new(format!("生效目标 {} RPM", self.controller.applied[fan]))
-                            .size(13.0)
+                            .size(SMALL_TEXT)
                             .strong()
                             .color(FAN_COLOR[fan]),
                     );
@@ -570,27 +541,37 @@ impl FanApp {
             });
             ui.separator();
             ui.columns(2, |columns| {
-                temperature(&mut columns[0], "CPU 温度", self.controller.temps.cpu_c);
-                temperature(&mut columns[1], "GPU 温度", self.controller.temps.gpu_c);
+                temperature(
+                    &mut columns[0],
+                    "CPU 温度",
+                    self.controller.temps.cpu_c,
+                    false,
+                );
+                temperature(
+                    &mut columns[1],
+                    "GPU 温度",
+                    self.controller.temps.gpu_c,
+                    self.controller.temps.gpu_standby,
+                );
             });
         });
     }
 
-    fn monitor(&self, ui: &mut egui::Ui, now: Instant) {
+    fn monitor(&self, ui: &mut egui::Ui) {
         self.readings(ui);
-        panel().show(ui, |ui| plot(ui, &self.history, now));
+        panel().show(ui, |ui| plot(ui, &self.controller.history));
     }
 
-    fn control_page(&mut self, ui: &mut egui::Ui, now: Instant) {
+    fn control_page(&mut self, ui: &mut egui::Ui) {
         self.heading(ui);
         ui.add_space(4.0);
         if ui.available_width() >= 960.0 {
             ui.columns(2, |columns| {
-                self.monitor(&mut columns[0], now);
+                self.monitor(&mut columns[0]);
                 self.editor_panel(&mut columns[1]);
             });
         } else {
-            self.monitor(ui, now);
+            self.monitor(ui);
             self.editor_panel(ui);
         }
     }
@@ -604,7 +585,7 @@ impl FanApp {
 
     fn editor(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("调速设置").size(19.0).strong());
+            ui.label(RichText::new("调速设置").size(SECTION_TEXT).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .add(segment("温控曲线", self.editor == Editor::Curve))
@@ -648,15 +629,18 @@ impl FanApp {
                 Editor::Manual => "应用手动目标",
                 Editor::Curve => "应用温控曲线",
             };
-            if ui.add(filled_button(apply_text)).clicked() {
+            if ui
+                .add_enabled(!self.controller.pending(), filled_button(apply_text))
+                .clicked()
+            {
                 let result = match self.editor {
                     Editor::Manual => self.controller.apply_manual(self.draft.manual),
                     Editor::Curve => self.controller.apply_curve(&self.draft.curve),
                 };
-                self.notify(result, "调速设置已应用");
+                self.queued(result, "调速设置已应用");
             }
             if ui
-                .add(tonal_button("保存配置"))
+                .add_enabled(!self.controller.pending(), tonal_button("保存配置"))
                 .on_hover_text("将当前编辑的手动目标和曲线保存到用户配置")
                 .clicked()
             {
@@ -664,7 +648,7 @@ impl FanApp {
                 self.notify(result, "已保存手动目标和温控曲线");
             }
             if ui
-                .add(tonal_button("读取配置"))
+                .add_enabled(!self.controller.pending(), tonal_button("读取配置"))
                 .on_hover_text("用已保存的配置替换编辑区")
                 .clicked()
             {
@@ -677,13 +661,18 @@ impl FanApp {
                 }
             }
         });
-        if let Some((ok, text)) = &self.feedback {
+        if self.controller.pending() {
+            ui.label(RichText::new("正在等待后台确认…").color(MUTED));
+        } else if let Some((ok, text)) = &self.feedback {
             ui.colored_label(if *ok { PRIMARY } else { ERROR }, text);
         }
     }
 
     fn curve_editor(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("按 CPU 与 GPU 中较高的温度，在相邻点间线性调速。").color(MUTED));
+        ui.label(
+            RichText::new("按 CPU 与 GPU 中较高的温度线性调速。独显休眠时使用 CPU 温度。")
+                .color(MUTED),
+        );
         let count = self.draft.curve.len();
         let mut remove = None;
         egui::Grid::new("curve-points")
@@ -697,7 +686,7 @@ impl FanApp {
                 for (index, point) in self.draft.curve.iter_mut().enumerate() {
                     ui.add(
                         egui::DragValue::new(&mut point.temp)
-                            .range(20..=100)
+                            .range(20..=MAX_CURVE_TEMP)
                             .suffix(" °C"),
                     );
                     for rpm in &mut point.rpm {
@@ -775,11 +764,11 @@ fn next_point(curve: &[Point]) -> Option<(usize, Point)> {
             ));
         }
     }
-    if last.temp < 100 {
+    if last.temp < MAX_CURVE_TEMP {
         return Some((
             curve.len(),
             Point {
-                temp: (last.temp + 5).min(100),
+                temp: (last.temp + 5).min(MAX_CURVE_TEMP),
                 rpm: last.rpm,
             },
         ));
@@ -834,11 +823,21 @@ fn marker(ui: &mut egui::Ui, color: Color32) {
     ui.painter().circle_filled(rect.center(), 3.5, color);
 }
 
-fn temperature(ui: &mut egui::Ui, name: &str, value: Option<f32>) {
+fn temperature(ui: &mut egui::Ui, name: &str, value: Option<f32>, standby: bool) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(name).size(13.0).color(MUTED));
-        let text = value.map_or_else(|| "暂无读数".to_owned(), |v| format!("{v:.1} °C"));
-        ui.label(RichText::new(text).size(17.0).strong());
+        ui.label(RichText::new(name).size(SMALL_TEXT).color(MUTED));
+        let text = value.map_or_else(
+            || {
+                if standby {
+                    "独显休眠"
+                } else {
+                    "暂无读数"
+                }
+                .to_owned()
+            },
+            |v| format!("{v:.1} °C"),
+        );
+        ui.label(RichText::new(text).size(SECTION_TEXT).strong());
     });
 }
 
@@ -906,15 +905,19 @@ fn resize_handle(ctx: &egui::Context) {
         });
 }
 
-fn plot(ui: &mut egui::Ui, history: &VecDeque<Sample>, now: Instant) {
+fn plot(ui: &mut egui::Ui, history: &[Sample]) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new("转速走势").size(18.0).strong());
-        ui.label(RichText::new("近 60 秒 · RPM").size(12.0).color(MUTED));
+        ui.label(RichText::new("转速走势").size(SECTION_TEXT).strong());
+        ui.label(
+            RichText::new("近 60 秒 · RPM")
+                .size(SMALL_TEXT)
+                .color(MUTED),
+        );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             for (fan, color) in FAN_COLOR.into_iter().enumerate().rev() {
                 ui.label(
                     RichText::new(format!("风扇 {}", fan + 1))
-                        .size(13.0)
+                        .size(SMALL_TEXT)
                         .color(color),
                 );
                 marker(ui, color);
@@ -930,7 +933,7 @@ fn plot(ui: &mut egui::Ui, history: &VecDeque<Sample>, now: Instant) {
     if inner.width() <= 0.0 {
         return;
     }
-    let font = FontId::proportional(11.0);
+    let font = FontId::proportional(SMALL_TEXT);
     for value in [0, 2000, 4000, 6000, 8000] {
         let y = inner.bottom() - value as f32 / 8000.0 * inner.height();
         p.line_segment(
@@ -999,7 +1002,7 @@ fn plot(ui: &mut egui::Ui, history: &VecDeque<Sample>, now: Instant) {
                 previous = None;
                 continue;
             };
-            let age = now.saturating_duration_since(sample.at).as_secs_f32();
+            let age = sample.age;
             if age > 60.0 {
                 continue;
             }
@@ -1007,12 +1010,12 @@ fn plot(ui: &mut egui::Ui, history: &VecDeque<Sample>, now: Instant) {
                 inner.right() - age / 60.0 * inner.width(),
                 inner.bottom() - (rpm[fan] as f32 / 8000.0).clamp(0.0, 1.0) * inner.height(),
             );
-            if previous.is_some_and(|at| sample.at.duration_since(at) >= Duration::from_secs(3)) {
+            if previous.is_some_and(|last: f32| (last - age).abs() >= 3.0) {
                 draw(&points);
                 points.clear();
             }
             points.push(pos);
-            previous = Some(sample.at);
+            previous = Some(age);
         }
         draw(&points);
     }
@@ -1028,8 +1031,6 @@ impl eframe::App for FanApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = Instant::now();
         self.tick(now);
-        #[cfg(feature = "live-verification")]
-        self.run_tray_probe();
         self.poll_startup_job();
         egui::CentralPanel::default()
             .frame(
@@ -1054,7 +1055,7 @@ impl eframe::App for FanApp {
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
                                     match self.page {
-                                        Page::Control => self.control_page(ui, now),
+                                        Page::Control => self.control_page(ui),
                                         Page::Settings => self.settings(ui),
                                     }
                                     ui.add_space(8.0);
@@ -1067,6 +1068,11 @@ impl eframe::App for FanApp {
         #[cfg(feature = "live-verification")]
         capture_layout(ctx);
         let elapsed = self.last_tick.map_or(Duration::ZERO, |last| last.elapsed());
-        ctx.request_repaint_after(TICK_INTERVAL.saturating_sub(elapsed));
+        let interval = if self.controller.pending() {
+            Duration::from_millis(100)
+        } else {
+            TICK_INTERVAL
+        };
+        ctx.request_repaint_after(interval.saturating_sub(elapsed));
     }
 }

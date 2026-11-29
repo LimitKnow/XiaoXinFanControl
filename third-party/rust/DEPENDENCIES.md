@@ -33,7 +33,6 @@ License and notice files came from cached crates.io packages and release-matched
 | [egui_glow](https://crates.io/crates/egui_glow/0.31.1) | 0.31.1 | `MIT OR Apache-2.0` | Runtime | [2 files](notices/egui_glow-0.31.1/) |
 | [emath](https://crates.io/crates/emath/0.31.1) | 0.31.1 | `MIT OR Apache-2.0` | Runtime | [2 files](notices/emath-0.31.1/) |
 | [epaint](https://crates.io/crates/epaint/0.31.1) | 0.31.1 | `MIT OR Apache-2.0` | Runtime | [2 files](notices/epaint-0.31.1/) |
-| [epaint_default_fonts](https://crates.io/crates/epaint_default_fonts/0.31.1) | 0.31.1 | `(MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0` | Runtime | [6 files](notices/epaint_default_fonts-0.31.1/) |
 | [error-code](https://crates.io/crates/error-code/3.4.0) | 3.4.0 | `BSL-1.0` | Runtime | [1 file](notices/error-code-3.4.0/) |
 | [fax](https://crates.io/crates/fax/0.2.7) | 0.2.7 | `MIT` | Runtime | [1 file](notices/fax-0.2.7/) |
 | [fdeflate](https://crates.io/crates/fdeflate/0.3.7) | 0.3.7 | `MIT OR Apache-2.0` | Runtime | [2 files](notices/fdeflate-0.3.7/) |
@@ -160,9 +159,6 @@ License and notice files came from cached crates.io packages and release-matched
 - epaint-0.31.1
   - [upstream/LICENSE-APACHE](notices/epaint-0.31.1/upstream/LICENSE-APACHE) · [Pinned upstream file](https://raw.githubusercontent.com/emilk/egui/1669e52a7ccfc3489c1b0999b9ed48894a0b3887/LICENSE-APACHE)
   - [upstream/LICENSE-MIT](notices/epaint-0.31.1/upstream/LICENSE-MIT) · [Pinned upstream file](https://raw.githubusercontent.com/emilk/egui/1669e52a7ccfc3489c1b0999b9ed48894a0b3887/LICENSE-MIT)
-- epaint_default_fonts-0.31.1
-  - [upstream/LICENSE-APACHE](notices/epaint_default_fonts-0.31.1/upstream/LICENSE-APACHE) · [Pinned upstream file](https://raw.githubusercontent.com/emilk/egui/1669e52a7ccfc3489c1b0999b9ed48894a0b3887/LICENSE-APACHE)
-  - [upstream/LICENSE-MIT](notices/epaint_default_fonts-0.31.1/upstream/LICENSE-MIT) · [Pinned upstream file](https://raw.githubusercontent.com/emilk/egui/1669e52a7ccfc3489c1b0999b9ed48894a0b3887/LICENSE-MIT)
 - gl_generator-0.14.0
   - [upstream/LICENSE](notices/gl_generator-0.14.0/upstream/LICENSE) · [Pinned upstream file](https://raw.githubusercontent.com/rust-windowing/gl-rs/ea503e8d5fb6d73c6030e6191ce738cd3bf3433e/LICENSE)
 - khronos_api-3.1.0
@@ -190,4 +186,4 @@ License and notice files came from cached crates.io packages and release-matched
 
 ## Coverage
 
-Each listed package has a local notice directory. Bundled egui fonts retain the separate notices included in the crate. For the Windows bindings that declare an MIT or Apache-2.0 choice, this bundle uses the MIT option and retains the corresponding upstream MIT notice.
+Each listed package has a local notice directory. The panel uses fonts installed with Windows. The notice directory also preserves the font notices from release 1.1.4. For the Windows bindings that declare an MIT or Apache-2.0 choice, this bundle uses the MIT option and retains the corresponding upstream MIT notice.

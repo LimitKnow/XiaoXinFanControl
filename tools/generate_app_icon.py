@@ -69,7 +69,10 @@ def draw_icon():
 def main():
     assets = Path(__file__).resolve().parents[1] / "assets"
     icon = draw_icon()
-    icon.save(assets / "fan-app.png", optimize=True)
+    # The header draws at 30 logical pixels. Keep the full resolution ICO for Explorer.
+    header_icon = icon.resize((64, 64), Image.Resampling.LANCZOS)
+    header_icon.save(assets / "fan-app.png", optimize=True)
+    (assets / "fan-app.rgba").write_bytes(header_icon.tobytes())
     icon.save(assets / "fan-app.ico", sizes=[(size, size) for size in ICON_SIZES])
     with Image.open(assets / "fan-app.ico") as packed:
         assert packed.ico.sizes() == {(size, size) for size in ICON_SIZES}

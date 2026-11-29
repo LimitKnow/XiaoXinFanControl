@@ -197,7 +197,9 @@ impl PawnModule {
                 &mut written,
             )
         };
-        check_pawn(status, &name.to_string_lossy())?;
+        if status < 0 {
+            check_pawn(status, &name.to_string_lossy())?;
+        }
         if written > output.len() {
             return Err("PawnIO 模块返回了无效的数据长度".into());
         }
@@ -264,11 +266,103 @@ const TACH: [u16; 2] = [0x181E, 0x1820];
 pub const MIN_RPM: u32 = 2000;
 pub const MAX_RPM: u32 = 7300;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Reading {
     pub rpm: [u32; 2],
     pub firmware: [u32; 2],
     pub manual: bool,
+}
+
+// The high-address selector is shared by all LPC clients. Keep its cache in
+// the same object as the ISA lock, never across transactions or retries.
+struct EcTransaction<'a> {
+    io: &'a PawnModule,
+    _lock: BusLock<'a>,
+    page: Option<u8>,
+}
+
+impl<'a> EcTransaction<'a> {
+    fn new(io: &'a PawnModule, bus: &'a NamedMutex) -> Result<Self> {
+        Ok(Self {
+            io,
+            _lock: bus.lock()?,
+            page: None,
+        })
+    }
+
+    // Byte transactions are only called inside a complete, bus-locked operation.
+    fn out(&self, port: u64, value: u8) -> Result<()> {
+        self.io
+            .execute(c"ioctl_pio_outb", &[port, u64::from(value)], &mut [])?;
+        Ok(())
+    }
+
+    fn select_address(&mut self, address: u16) -> Result<()> {
+        let [hi, lo] = address.to_be_bytes();
+        for (register, value) in [(0x11, hi), (0x10, lo)] {
+            if register == 0x11 && self.page == Some(hi) {
+                continue;
+            }
+            self.out(0x4E, 0x2E)?;
+            self.out(0x4F, register)?;
+            self.out(0x4E, 0x2F)?;
+            self.out(0x4F, value)?;
+        }
+        self.out(0x4E, 0x2E)?;
+        self.out(0x4F, 0x12)?;
+        self.out(0x4E, 0x2F)?;
+        self.page = Some(hi);
+        Ok(())
+    }
+
+    fn read_byte(&mut self, address: u16) -> Result<u8> {
+        self.select_address(address)?;
+        let mut output = [0];
+        if self.io.execute(c"ioctl_pio_inb", &[0x4F], &mut output)? != 1 || output[0] > 255 {
+            return Err(format!("读取 EC 0x{address:04X} 返回无效数据"));
+        }
+        Ok(output[0] as u8)
+    }
+
+    fn write_byte(&mut self, address: u16, value: u8) -> Result<()> {
+        // Always program the entire target address before any data write.
+        self.page = None;
+        self.select_address(address)?;
+        self.out(0x4F, value)
+    }
+
+    fn rpm(&mut self, address: u16) -> Result<u32> {
+        // The EC updates the tachometer while the two bytes are read. Recheck
+        // the high byte when a sample crosses a 256-count boundary.
+        for _ in 0..3 {
+            let hi = self.read_byte(address + 1)?;
+            let lo = self.read_byte(address)?;
+            if self.read_byte(address + 1)? == hi {
+                let tach = u16::from_be_bytes([hi, lo]);
+                return Ok(match tach {
+                    0 | u16::MAX => 0,
+                    t => (2_156_000 + u32::from(t) / 2) / u32::from(t),
+                });
+            }
+        }
+        Err("风扇转速尚未稳定，无法获取一致的测速读数".into())
+    }
+
+    fn switch_manual(&mut self, enabled: bool) -> Result<()> {
+        let flags = self.read_byte(FLAGS)?;
+        let new = if enabled {
+            flags | MANUAL_BIT
+        } else {
+            flags & !MANUAL_BIT
+        };
+        if new != flags {
+            self.write_byte(FLAGS, new)?;
+        }
+        if (self.read_byte(FLAGS)? & MANUAL_BIT != 0) != enabled {
+            return Err("EC 模式回读与请求不一致".into());
+        }
+        Ok(())
+    }
 }
 
 pub struct Hardware {
@@ -286,9 +380,9 @@ impl Hardware {
             owns_manual: false,
         };
         {
-            let _guard = ec.bus.lock()?;
+            let mut tx = EcTransaction::new(&ec.io, &ec.bus)?;
             ec.io.execute(c"ioctl_select_slot", &[1], &mut [])?;
-            let chip = u16::from_be_bytes([ec.read_byte(0x2000)?, ec.read_byte(0x2001)?]);
+            let chip = u16::from_be_bytes([tx.read_byte(0x2000)?, tx.read_byte(0x2001)?]);
             if chip != 0x8987 {
                 return Err(format!("嵌入式控制器标识为 0x{chip:04X}，需要 IT8987"));
             }
@@ -296,83 +390,16 @@ impl Hardware {
         Ok(ec)
     }
 
-    // Byte transactions are only called inside a complete, bus-locked operation.
-    fn out(&self, port: u64, value: u8) -> Result<()> {
-        self.io
-            .execute(c"ioctl_pio_outb", &[port, u64::from(value)], &mut [])?;
-        Ok(())
-    }
-
-    fn select_address(&self, address: u16) -> Result<()> {
-        let [hi, lo] = address.to_be_bytes();
-        for (register, value) in [(0x11, hi), (0x10, lo)] {
-            self.out(0x4E, 0x2E)?;
-            self.out(0x4F, register)?;
-            self.out(0x4E, 0x2F)?;
-            self.out(0x4F, value)?;
-        }
-        self.out(0x4E, 0x2E)?;
-        self.out(0x4F, 0x12)?;
-        self.out(0x4E, 0x2F)
-    }
-
-    fn read_byte(&self, address: u16) -> Result<u8> {
-        self.select_address(address)?;
-        let mut output = [0];
-        if self.io.execute(c"ioctl_pio_inb", &[0x4F], &mut output)? != 1 || output[0] > 255 {
-            return Err(format!("读取 EC 0x{address:04X} 返回无效数据"));
-        }
-        Ok(output[0] as u8)
-    }
-
-    fn write_byte(&self, address: u16, value: u8) -> Result<()> {
-        self.select_address(address)?;
-        self.out(0x4F, value)
-    }
-
-    fn rpm(&self, address: u16) -> Result<u32> {
-        // The EC updates the tachometer while the two bytes are read. Recheck
-        // the high byte when a sample crosses a 256-count boundary.
-        for _ in 0..3 {
-            let hi = self.read_byte(address + 1)?;
-            let lo = self.read_byte(address)?;
-            if self.read_byte(address + 1)? == hi {
-                let tach = u16::from_be_bytes([hi, lo]);
-                return Ok(match tach {
-                    0 | u16::MAX => 0,
-                    t => (2_156_000 + u32::from(t) / 2) / u32::from(t),
-                });
-            }
-        }
-        Err("风扇转速尚未稳定，无法获取一致的测速读数".into())
-    }
-
     pub fn read(&self) -> Result<Reading> {
-        let _guard = self.bus.lock()?;
+        let mut tx = EcTransaction::new(&self.io, &self.bus)?;
         Ok(Reading {
-            rpm: [self.rpm(TACH[0])?, self.rpm(TACH[1])?],
+            rpm: [tx.rpm(TACH[0])?, tx.rpm(TACH[1])?],
             firmware: [
-                u32::from(self.read_byte(FIRMWARE_TARGET[0])?) * 100,
-                u32::from(self.read_byte(FIRMWARE_TARGET[1])?) * 100,
+                u32::from(tx.read_byte(FIRMWARE_TARGET[0])?) * 100,
+                u32::from(tx.read_byte(FIRMWARE_TARGET[1])?) * 100,
             ],
-            manual: self.read_byte(FLAGS)? & MANUAL_BIT != 0,
+            manual: tx.read_byte(FLAGS)? & MANUAL_BIT != 0,
         })
-    }
-
-    fn switch_manual(&self, enabled: bool) -> Result<()> {
-        let flags = self.read_byte(FLAGS)?;
-        let new = if enabled {
-            flags | MANUAL_BIT
-        } else {
-            flags & !MANUAL_BIT
-        };
-        if new != flags {
-            self.write_byte(FLAGS, new)?;
-        }
-        if (self.read_byte(FLAGS)? & MANUAL_BIT != 0) != enabled {
-            return Err("EC 模式回读与请求不一致".into());
-        }
-        Ok(())
     }
 
     pub fn set(&mut self, rpm: [u32; 2]) -> Result<()> {
@@ -385,14 +412,14 @@ impl Hardware {
             ));
         }
         let write_result = {
-            let _guard = self.bus.lock()?;
-            if !self.owns_manual && self.read_byte(FLAGS)? & MANUAL_BIT != 0 {
+            let mut tx = EcTransaction::new(&self.io, &self.bus)?;
+            if !self.owns_manual && tx.read_byte(FLAGS)? & MANUAL_BIT != 0 {
                 return Err(
                     "已有手动控制，请先释放其他控制程序，或明确选择恢复固件自动控制".into(),
                 );
             }
             for (register, target) in FIRMWARE_TARGET.into_iter().zip(rpm) {
-                let required = u32::from(self.read_byte(register)?) * 100;
+                let required = u32::from(tx.read_byte(register)?) * 100;
                 if required > target {
                     return Err(format!("固件散热需求已升至 {required} RPM，请重新应用目标"));
                 }
@@ -403,14 +430,14 @@ impl Hardware {
             (|| {
                 for (register, target) in SETPOINT.into_iter().zip(rpm) {
                     let value = (target / 100) as u8;
-                    if self.read_byte(register)? != value {
-                        self.write_byte(register, value)?;
+                    if tx.read_byte(register)? != value {
+                        tx.write_byte(register, value)?;
                     }
-                    if self.read_byte(register)? != value {
+                    if tx.read_byte(register)? != value {
                         return Err(format!("EC 转速目标 {target} RPM 回读失败"));
                     }
                 }
-                self.switch_manual(true)
+                tx.switch_manual(true)
             })()
         };
         if let Err(err) = write_result {
@@ -423,17 +450,17 @@ impl Hardware {
     }
 
     fn release_once(&self) -> Result<()> {
-        let _guard = self.bus.lock()?;
-        if self.read_byte(FLAGS)? & MANUAL_BIT == 0 && !self.owns_manual {
+        let mut tx = EcTransaction::new(&self.io, &self.bus)?;
+        if tx.read_byte(FLAGS)? & MANUAL_BIT == 0 && !self.owns_manual {
             return Ok(());
         }
         // Clearing active setpoints before restoring automatic mode would stop
         // both fans. Check that the EC accepted the mode change first.
-        self.switch_manual(false)?;
+        tx.switch_manual(false)?;
         for register in SETPOINT {
-            self.write_byte(register, 0)?;
+            tx.write_byte(register, 0)?;
         }
-        if self.read_byte(FLAGS)? & MANUAL_BIT != 0 {
+        if tx.read_byte(FLAGS)? & MANUAL_BIT != 0 {
             return Err("EC 尚未交回固件自动控制".into());
         }
         Ok(())

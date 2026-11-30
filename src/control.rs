@@ -79,8 +79,8 @@ fn valid_targets(rpm: [u32; 2]) -> Result<(), String> {
 }
 
 pub const MAX_CURVE_TEMP: i32 = 89;
-const CPU_TRIP: f32 = 90.;
-const GPU_TRIP: f32 = 85.;
+const CPU_BOOST_TEMP: f32 = 90.;
+const GPU_BOOST_TEMP: f32 = 85.;
 
 fn valid_curve(points: &[Point]) -> Result<(), String> {
     validate_curve_range(points, MAX_CURVE_TEMP)
@@ -173,17 +173,31 @@ impl CurveResponse {
 }
 
 fn hot(temps: Temperatures) -> bool {
-    temps.cpu_c.is_some_and(|t| t >= CPU_TRIP) || temps.gpu_c.is_some_and(|t| t >= GPU_TRIP)
+    temps.cpu_c.is_some_and(|t| t >= CPU_BOOST_TEMP)
+        || temps.gpu_c.is_some_and(|t| t >= GPU_BOOST_TEMP)
 }
 
-struct ThermalPause {
-    curve: Vec<Point>,
+#[derive(Default)]
+struct ThermalBoost {
+    active: bool,
     cool_since: Option<Instant>,
     last_sample: Option<Instant>,
 }
 
-impl ThermalPause {
-    fn can_resume(&mut self, temps: Temperatures, now: Instant) -> bool {
+impl ThermalBoost {
+    fn update(&mut self, temps: Temperatures, now: Instant) -> Result<(f32, bool), &'static str> {
+        let temperature = temps.control_c().ok_or("CPU 或 GPU 温度暂时不可用")?;
+        if hot(temps) {
+            self.active = true;
+            self.cool_since = None;
+            self.last_sample = Some(now);
+        } else if self.active && self.has_cooled(temps, now) {
+            *self = Self::default();
+        }
+        Ok((temperature, self.active))
+    }
+
+    fn has_cooled(&mut self, temps: Temperatures, now: Instant) -> bool {
         if self
             .last_sample
             .replace(now)
@@ -191,9 +205,10 @@ impl ThermalPause {
         {
             self.cool_since = None;
         }
-        let cool = temps.control_c().is_some()
-            && temps.cpu_c.is_some_and(|t| t <= CPU_TRIP - 5.)
-            && (temps.gpu_c.is_some_and(|t| t <= GPU_TRIP - 5.) || temps.gpu_standby);
+        let cool = temps.cpu_c.is_some_and(|t| t <= CPU_BOOST_TEMP - 5.)
+            && temps
+                .gpu_c
+                .map_or(temps.gpu_standby, |t| t <= GPU_BOOST_TEMP - 5.);
         if !cool {
             self.cool_since = None;
             return false;
@@ -208,6 +223,30 @@ enum Control {
     Curve(Vec<Point>),
 }
 
+impl Control {
+    fn target(&self, temperature: f32, boosting: bool) -> [u32; 2] {
+        if boosting {
+            return [MAX_RPM; 2];
+        }
+        match self {
+            Self::Manual(rpm) => *rpm,
+            Self::Curve(points) => target_at(points, temperature),
+            Self::Automatic => unreachable!(),
+        }
+    }
+}
+
+fn active_status(mode: Mode, boosting: bool) -> &'static str {
+    if boosting {
+        return "高温时使用两路最高目标转速，稳定降温后恢复原调速";
+    }
+    match mode {
+        Mode::Manual => "正在按两路手动目标调速",
+        Mode::Curve => "正在按温控曲线调速",
+        Mode::Automatic => unreachable!(),
+    }
+}
+
 pub struct Controller {
     hw: Option<Hardware>,
     guard: Option<Guard>,
@@ -215,7 +254,7 @@ pub struct Controller {
     control: Control,
     slow_since: [Option<Instant>; 2],
     response: CurveResponse,
-    paused: Option<ThermalPause>,
+    thermal_boost: ThermalBoost,
     pub mode: Mode,
     pub status: String,
     pub reading: Option<Reading>,
@@ -232,7 +271,7 @@ impl Controller {
             control: Control::Automatic,
             slow_since: [None; 2],
             response: CurveResponse::default(),
-            paused: None,
+            thermal_boost: ThermalBoost::default(),
             mode: Mode::Automatic,
             status: "正在连接本机风扇".into(),
             reading: None,
@@ -259,14 +298,6 @@ impl Controller {
             self.hw = None;
         }
         result
-    }
-
-    fn safe_temperature(&self) -> Result<f32, String> {
-        let temperature = self.temps.control_c().ok_or("CPU 或 GPU 温度暂时不可用")?;
-        if hot(self.temps) {
-            return Err("达到保护温度（CPU 90 °C 或 GPU 85 °C）".into());
-        }
-        Ok(temperature)
     }
 
     fn write(&mut self, desired: [u32; 2], reading: Reading) -> Result<(), String> {
@@ -296,19 +327,6 @@ impl Controller {
 
     pub fn tick(&mut self) {
         let checked = self.refresh().and_then(|reading| {
-            if let Some(pause) = self.paused.as_mut() {
-                let healthy_fans = (0..2).all(|i| reading.rpm[i] >= reading.firmware[i] * 65 / 100);
-                if reading.manual || self.temps.control_c().is_none() || !healthy_fans {
-                    self.paused = None;
-                    self.status = if reading.manual { "检测到外部手动控制，取消曲线恢复" }
-                        else if !healthy_fans { "风扇未达到固件预期转速，已取消曲线恢复" }
-                        else { "温度暂时不可用，已取消曲线恢复" }.into();
-                } else if pause.can_resume(self.temps, Instant::now()) {
-                    let paused = self.paused.take().unwrap();
-                    self.apply(Control::Curve(paused.curve))?;
-                }
-                return Ok(());
-            }
             if matches!(self.control, Control::Automatic) {
                 if self.status == "正在连接本机风扇" || self.status.starts_with("连接失败")
                 {
@@ -320,21 +338,9 @@ impl Controller {
                 }
                 return Ok(());
             }
-            if matches!(self.control, Control::Curve(_)) && hot(self.temps)
-                && self.temps.control_c().is_some() && reading.manual {
-                let Control::Curve(curve) = std::mem::replace(&mut self.control, Control::Automatic) else { unreachable!() };
-                let healthy_fans = self.slow_since.iter().all(Option::is_none)
-                    && (0..2).all(|i| reading.rpm[i] >= self.applied[i] * 65 / 100);
-                self.release().map_err(|e| format!("高温保护，无法确认固件接管：{e}"))?;
-                if healthy_fans {
-                    self.paused = Some(ThermalPause {curve, cool_since: None, last_sample: None});
-                    self.status = "高温保护：固件调速中；CPU ≤ 85 °C、GPU ≤ 80 °C 或待机，持续 20 秒后恢复曲线".into();
-                } else {
-                    self.status = "高温保护：风扇未达到预期转速，保持固件自动调速".into();
-                }
-                return Ok(());
-            }
-            let temperature = self.safe_temperature()?;
+            let now = Instant::now();
+            let was_boosting = self.thermal_boost.active;
+            let (temperature, boosting) = self.thermal_boost.update(self.temps, now)?;
             for (i, speed) in reading.rpm.into_iter().enumerate() {
                 if speed < self.applied[i] * 65 / 100 {
                     if self.slow_since[i]
@@ -348,16 +354,15 @@ impl Controller {
                     self.slow_since[i] = None;
                 }
             }
-            let desired = match &self.control {
-                Control::Manual(rpm) => *rpm,
-                Control::Curve(points) => target_at(points, self.response.temperature(temperature, Instant::now())),
-                Control::Automatic => unreachable!(),
-            };
-            self.write(desired, reading)
+            let filtered = self.response.temperature(temperature, now);
+            self.write(self.control.target(filtered, boosting), reading)?;
+            if was_boosting != boosting {
+                self.status = active_status(self.mode, boosting).into();
+            }
+            Ok(())
         });
         if let Err(error) = checked {
             if self.mode == Mode::Automatic {
-                self.paused = None;
                 self.status = format!("连接失败：{error}");
             } else {
                 self.stop_after_error(&error);
@@ -367,22 +372,19 @@ impl Controller {
 
     fn apply(&mut self, control: Control) -> Result<(), String> {
         let reading = self.refresh()?;
-        let temperature = self.safe_temperature()?;
-        let (mode, desired, status) = match &control {
-            Control::Manual(rpm) => (Mode::Manual, *rpm, "正在按两路手动目标调速"),
-            Control::Curve(points) => (
-                Mode::Curve,
-                target_at(points, temperature),
-                "正在按温控曲线调速",
-            ),
+        let (temperature, boosting) = self.thermal_boost.update(self.temps, Instant::now())?;
+        let mode = match &control {
+            Control::Manual(_) => Mode::Manual,
+            Control::Curve(_) => Mode::Curve,
             Control::Automatic => unreachable!(),
         };
-        if let Err(error) = self.write(desired, reading) {
+        if let Err(error) = self.write(control.target(temperature, boosting), reading) {
             if self.mode != Mode::Automatic {
                 self.stop_after_error(&error);
             } else {
                 // The worker alone knows whether a failed first SET reached the EC.
                 drop(self.guard.take());
+                self.thermal_boost = ThermalBoost::default();
             }
             return Err(error);
         }
@@ -393,23 +395,21 @@ impl Controller {
         self.slow_since = [None; 2];
         self.control = control;
         self.mode = mode;
-        self.status = status.into();
+        self.status = active_status(mode, boosting).into();
         Ok(())
     }
 
     pub fn apply_manual(&mut self, rpm: [u32; 2]) -> Result<(), String> {
         valid_targets(rpm)?;
-        self.paused = None;
         self.apply(Control::Manual(rpm))
     }
     pub fn apply_curve(&mut self, curve: &[Point]) -> Result<(), String> {
         valid_curve(curve)?;
-        self.paused = None;
         self.apply(Control::Curve(curve.to_vec()))
     }
 
     fn release(&mut self) -> Result<(), String> {
-        self.paused = None;
+        self.thermal_boost = ThermalBoost::default();
         self.response = CurveResponse::default();
         self.control = Control::Automatic;
         self.mode = Mode::Automatic;
@@ -576,39 +576,50 @@ mod tests {
     }
 
     #[test]
-    fn thermal_handoff_keeps_hard_trip_and_waits_for_uninterrupted_cool_samples() {
+    fn hot_targets_stay_at_max_until_uninterrupted_cooling() {
         let temps = |cpu, gpu| Temperatures {
             cpu_c: Some(cpu),
             gpu_c: Some(gpu),
             gpu_standby: false,
         };
-        assert!(hot(temps(90., 60.)));
-        assert!(hot(temps(70., 85.)));
-        assert!(!hot(temps(89.9, 84.9)));
-        let mut pause = ThermalPause {
-            curve: vec![],
-            cool_since: None,
-            last_sample: None,
-        };
+        let manual = Control::Manual([3500, 3700]);
+        let curve = Control::Curve(Settings::default().curve);
+        let mut boost = ThermalBoost::default();
         let start = Instant::now();
         let t = |seconds| start + Duration::from_secs(seconds);
-        assert!(!pause.can_resume(temps(84., 79.), t(0)));
-        assert!(!pause.can_resume(temps(84., 79.), t(30))); // sleep or polling delay
+        assert!(!boost.update(temps(89.9, 84.9), t(0)).unwrap().1);
+        for (time, hot_temps) in [(1, temps(90., 60.)), (2, temps(70., 85.))] {
+            let (temperature, boosting) = boost.update(hot_temps, t(time)).unwrap();
+            assert_eq!(manual.target(temperature, boosting), [MAX_RPM; 2]);
+            assert_eq!(curve.target(temperature, boosting), [MAX_RPM; 2]);
+        }
+        assert!(boost.update(temps(84., 79.), t(3)).unwrap().1);
+        assert!(boost.update(temps(84., 79.), t(30)).unwrap().1); // sleep or polling delay
         for i in 31..40 {
-            assert!(!pause.can_resume(temps(84., 79.), t(i)));
+            assert!(boost.update(temps(84., 79.), t(i)).unwrap().1);
         }
-        assert!(!pause.can_resume(temps(84., 82.), t(40))); // recovery hysteresis
+        assert!(boost.update(temps(84., 82.), t(40)).unwrap().1); // recovery hysteresis
         for i in 41..61 {
-            assert!(!pause.can_resume(temps(84., 79.), t(i)));
+            assert!(boost.update(temps(84., 79.), t(i)).unwrap().1);
         }
-        assert!(pause.can_resume(temps(84., 79.), t(61)));
-        assert!(!pause.can_resume(
-            Temperatures {
-                cpu_c: Some(70.),
-                ..Default::default()
-            },
-            t(62)
-        ));
+        let (temperature, boosting) = boost.update(temps(84., 79.), t(61)).unwrap();
+        assert_eq!(manual.target(temperature, boosting), [3500, 3700]);
+        assert_eq!(curve.target(temperature, boosting), [6300, 6400]);
+    }
+
+    #[test]
+    fn hot_cpu_still_requires_gpu_temperature_or_fresh_standby() {
+        let mut boost = ThermalBoost::default();
+        let mut temps = Temperatures {
+            cpu_c: Some(92.),
+            ..Default::default()
+        };
+        let now = Instant::now();
+        assert!(boost.update(temps, now).is_err());
+        temps.gpu_standby = true;
+        assert_eq!(boost.update(temps, now), Ok((92., true)));
+        temps.gpu_standby = false;
+        assert!(boost.update(temps, now).is_err());
     }
 
     #[test]

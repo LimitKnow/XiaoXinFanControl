@@ -2,6 +2,10 @@
 
 一款用 Rust 编写的 Windows 双风扇监控和调速工具，面向联想小新 Pro 16ACH 2021（IdeaPad 5 Pro 16ACH6）。
 
+<img src="assets/readme/fan-curve.png" alt="小新风扇控制原生面板，显示两路风扇转速、历史走势和温控曲线" width="640">
+
+*温控曲线面板。图中温度与转速为示例数据。*
+
 ## 兼容性
 
 | 项目 | 已实测配置 |

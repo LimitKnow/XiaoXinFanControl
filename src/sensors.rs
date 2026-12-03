@@ -20,6 +20,10 @@ pub struct Temperatures {
 }
 
 impl Temperatures {
+    pub fn paired_c(&self) -> Option<f32> {
+        Some(self.cpu_c?.max(self.gpu_c?))
+    }
+
     pub fn control_c(&self) -> Option<f32> {
         let cpu = self.cpu_c?;
         match self.gpu_c {
@@ -88,7 +92,7 @@ impl SensorMonitor {
                     Some(state) if state == PowerDeviceD3 => Some(Sample::Standby),
                     Some(state) if state == PowerDeviceD0 => {
                         // A slow NVML initialization after a wake must not leave a
-                        // previous D3 sample authorizing CPU-only curve control.
+                        // previous D3 sample authorizing CPU-only initial takeover.
                         let mut current = shared.lock().ok()?;
                         if matches!(current[1].map(|s| s.value), Some(Sample::Standby)) {
                             current[1] = None;

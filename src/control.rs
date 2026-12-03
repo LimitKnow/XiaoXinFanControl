@@ -81,6 +81,7 @@ fn valid_targets(rpm: [u32; 2]) -> Result<(), String> {
 pub const MAX_CURVE_TEMP: i32 = 89;
 const CPU_BOOST_TEMP: f32 = 90.;
 const GPU_BOOST_TEMP: f32 = 85.;
+const HOLDING_STATUS: &str = "温度读数暂缺，保持当前转速目标";
 
 fn valid_curve(points: &[Point]) -> Result<(), String> {
     validate_curve_range(points, MAX_CURVE_TEMP)
@@ -150,7 +151,11 @@ struct CurveResponse {
 }
 
 impl CurveResponse {
-    fn temperature(&mut self, sample: f32, now: Instant) -> f32 {
+    fn temperature(&mut self, sample: Option<f32>, now: Instant) -> Option<f32> {
+        let Some(sample) = sample else {
+            self.falling_since = None;
+            return None;
+        };
         let held = self.held.unwrap_or(sample);
         let next = if sample >= held {
             self.falling_since = None;
@@ -168,7 +173,7 @@ impl CurveResponse {
             held
         };
         self.held = Some(next);
-        next
+        Some(next)
     }
 }
 
@@ -185,8 +190,7 @@ struct ThermalBoost {
 }
 
 impl ThermalBoost {
-    fn update(&mut self, temps: Temperatures, now: Instant) -> Result<(f32, bool), &'static str> {
-        let temperature = temps.control_c().ok_or("CPU 或 GPU 温度暂时不可用")?;
+    fn update(&mut self, temps: Temperatures, now: Instant) -> bool {
         if hot(temps) {
             self.active = true;
             self.cool_since = None;
@@ -194,7 +198,7 @@ impl ThermalBoost {
         } else if self.active && self.has_cooled(temps, now) {
             *self = Self::default();
         }
-        Ok((temperature, self.active))
+        self.active
     }
 
     fn has_cooled(&mut self, temps: Temperatures, now: Instant) -> bool {
@@ -206,9 +210,7 @@ impl ThermalBoost {
             self.cool_since = None;
         }
         let cool = temps.cpu_c.is_some_and(|t| t <= CPU_BOOST_TEMP - 5.)
-            && temps
-                .gpu_c
-                .map_or(temps.gpu_standby, |t| t <= GPU_BOOST_TEMP - 5.);
+            && temps.gpu_c.is_some_and(|t| t <= GPU_BOOST_TEMP - 5.);
         if !cool {
             self.cool_since = None;
             return false;
@@ -224,10 +226,13 @@ enum Control {
 }
 
 impl Control {
-    fn target(&self, temperature: f32, boosting: bool) -> [u32; 2] {
+    fn target(&self, temperature: Option<f32>, boosting: bool, applied: [u32; 2]) -> [u32; 2] {
         if boosting {
             return [MAX_RPM; 2];
         }
+        let Some(temperature) = temperature else {
+            return applied;
+        };
         match self {
             Self::Manual(rpm) => *rpm,
             Self::Curve(points) => target_at(points, temperature),
@@ -340,7 +345,7 @@ impl Controller {
             }
             let now = Instant::now();
             let was_boosting = self.thermal_boost.active;
-            let (temperature, boosting) = self.thermal_boost.update(self.temps, now)?;
+            let boosting = self.thermal_boost.update(self.temps, now);
             for (i, speed) in reading.rpm.into_iter().enumerate() {
                 if speed < self.applied[i] * 65 / 100 {
                     if self.slow_since[i]
@@ -354,9 +359,16 @@ impl Controller {
                     self.slow_since[i] = None;
                 }
             }
-            let filtered = self.response.temperature(temperature, now);
-            self.write(self.control.target(filtered, boosting), reading)?;
-            if was_boosting != boosting {
+            let filtered = self.response.temperature(self.temps.paired_c(), now);
+            self.write(
+                self.control.target(filtered, boosting, self.applied),
+                reading,
+            )?;
+            if filtered.is_none() && !boosting {
+                if self.status != HOLDING_STATUS {
+                    self.status = HOLDING_STATUS.into();
+                }
+            } else if was_boosting != boosting || self.status == HOLDING_STATUS {
                 self.status = active_status(self.mode, boosting).into();
             }
             Ok(())
@@ -372,13 +384,17 @@ impl Controller {
 
     fn apply(&mut self, control: Control) -> Result<(), String> {
         let reading = self.refresh()?;
-        let (temperature, boosting) = self.thermal_boost.update(self.temps, Instant::now())?;
+        let temperature = self.temps.control_c().ok_or("CPU 或 GPU 温度暂时不可用")?;
+        let boosting = self.thermal_boost.update(self.temps, Instant::now());
         let mode = match &control {
             Control::Manual(_) => Mode::Manual,
             Control::Curve(_) => Mode::Curve,
             Control::Automatic => unreachable!(),
         };
-        if let Err(error) = self.write(control.target(temperature, boosting), reading) {
+        if let Err(error) = self.write(
+            control.target(Some(temperature), boosting, self.applied),
+            reading,
+        ) {
             if self.mode != Mode::Automatic {
                 self.stop_after_error(&error);
             } else {
@@ -540,14 +556,16 @@ mod tests {
         let start = Instant::now();
         let t = |seconds| start + Duration::from_secs(seconds);
         let mut filter = CurveResponse::default();
-        assert_eq!(filter.temperature(60., t(0)), 60.);
-        assert_eq!(filter.temperature(67., t(1)), 67.);
-        assert_eq!(filter.temperature(66., t(2)), 67.);
-        assert_eq!(filter.temperature(64., t(3)), 67.);
-        assert_eq!(filter.temperature(66., t(5)), 67.);
-        assert_eq!(filter.temperature(63., t(8)), 67.);
-        assert_eq!(filter.temperature(63., t(13)), 63.);
-        assert_eq!(filter.temperature(70., t(14)), 70.);
+        assert_eq!(filter.temperature(Some(60.), t(0)), Some(60.));
+        assert_eq!(filter.temperature(Some(67.), t(1)), Some(67.));
+        assert_eq!(filter.temperature(Some(66.), t(2)), Some(67.));
+        assert_eq!(filter.temperature(Some(64.), t(3)), Some(67.));
+        assert_eq!(filter.temperature(Some(66.), t(5)), Some(67.));
+        assert_eq!(filter.temperature(Some(63.), t(8)), Some(67.));
+        assert_eq!(filter.temperature(None, t(12)), None);
+        assert_eq!(filter.temperature(Some(63.), t(13)), Some(67.));
+        assert_eq!(filter.temperature(Some(63.), t(18)), Some(63.));
+        assert_eq!(filter.temperature(Some(70.), t(19)), Some(70.));
     }
 
     #[test]
@@ -587,39 +605,103 @@ mod tests {
         let mut boost = ThermalBoost::default();
         let start = Instant::now();
         let t = |seconds| start + Duration::from_secs(seconds);
-        assert!(!boost.update(temps(89.9, 84.9), t(0)).unwrap().1);
+        let applied = [4000, 4200];
+        assert!(!boost.update(temps(89.9, 84.9), t(0)));
         for (time, hot_temps) in [(1, temps(90., 60.)), (2, temps(70., 85.))] {
-            let (temperature, boosting) = boost.update(hot_temps, t(time)).unwrap();
-            assert_eq!(manual.target(temperature, boosting), [MAX_RPM; 2]);
-            assert_eq!(curve.target(temperature, boosting), [MAX_RPM; 2]);
+            let boosting = boost.update(hot_temps, t(time));
+            assert_eq!(
+                manual.target(hot_temps.paired_c(), boosting, applied),
+                [MAX_RPM; 2]
+            );
+            assert_eq!(
+                curve.target(hot_temps.paired_c(), boosting, applied),
+                [MAX_RPM; 2]
+            );
         }
-        assert!(boost.update(temps(84., 79.), t(3)).unwrap().1);
-        assert!(boost.update(temps(84., 79.), t(30)).unwrap().1); // sleep or polling delay
+        assert!(boost.update(temps(84., 79.), t(3)));
+        assert!(boost.update(temps(84., 79.), t(30))); // sleep or polling delay
         for i in 31..40 {
-            assert!(boost.update(temps(84., 79.), t(i)).unwrap().1);
+            assert!(boost.update(temps(84., 79.), t(i)));
         }
-        assert!(boost.update(temps(84., 82.), t(40)).unwrap().1); // recovery hysteresis
+        assert!(boost.update(temps(84., 82.), t(40))); // recovery hysteresis
         for i in 41..61 {
-            assert!(boost.update(temps(84., 79.), t(i)).unwrap().1);
+            assert!(boost.update(temps(84., 79.), t(i)));
         }
-        let (temperature, boosting) = boost.update(temps(84., 79.), t(61)).unwrap();
-        assert_eq!(manual.target(temperature, boosting), [3500, 3700]);
-        assert_eq!(curve.target(temperature, boosting), [6300, 6400]);
+        let boosting = boost.update(temps(84., 79.), t(61));
+        assert_eq!(manual.target(Some(84.), boosting, applied), [3500, 3700]);
+        assert_eq!(curve.target(Some(84.), boosting, applied), [6300, 6400]);
     }
 
     #[test]
-    fn hot_cpu_still_requires_gpu_temperature_or_fresh_standby() {
+    fn missing_temperatures_hold_both_targets_until_readings_resume() {
+        let manual = Control::Manual([3500, 3700]);
+        let curve = Control::Curve(Settings::default().curve);
+        let now = Instant::now();
+        let applied = [3800, 4200];
         let mut boost = ThermalBoost::default();
-        let mut temps = Temperatures {
+        for (cpu_c, gpu_c, gpu_standby) in [
+            (None, Some(65.), false),
+            (Some(55.), None, false),
+            (Some(55.), None, true),
+            (None, None, false),
+        ] {
+            let temps = Temperatures {
+                cpu_c,
+                gpu_c,
+                gpu_standby,
+            };
+            let boosting = boost.update(temps, now);
+            assert_eq!(manual.target(temps.paired_c(), boosting, applied), applied);
+            assert_eq!(curve.target(temps.paired_c(), boosting, applied), applied);
+        }
+        let temps = Temperatures {
+            cpu_c: Some(55.),
+            gpu_c: Some(60.),
+            ..Default::default()
+        };
+        let boosting = boost.update(temps, now);
+        assert_eq!(
+            manual.target(temps.paired_c(), boosting, applied),
+            [3500, 3700]
+        );
+        assert_eq!(
+            curve.target(temps.paired_c(), boosting, applied),
+            [3700, 3800]
+        );
+    }
+
+    #[test]
+    fn missing_temperature_keeps_confirmed_thermal_boost_active() {
+        let mut boost = ThermalBoost::default();
+        let manual = Control::Manual([3500, 3700]);
+        let start = Instant::now();
+        let t = |seconds| start + Duration::from_secs(seconds);
+        let hot = Temperatures {
             cpu_c: Some(92.),
             ..Default::default()
         };
-        let now = Instant::now();
-        assert!(boost.update(temps, now).is_err());
-        temps.gpu_standby = true;
-        assert_eq!(boost.update(temps, now), Ok((92., true)));
-        temps.gpu_standby = false;
-        assert!(boost.update(temps, now).is_err());
+        assert_eq!(
+            manual.target(hot.paired_c(), boost.update(hot, t(0)), [3500, 3700]),
+            [MAX_RPM; 2]
+        );
+        let cool = Temperatures {
+            cpu_c: Some(84.),
+            gpu_c: Some(79.),
+            ..Default::default()
+        };
+        for i in 1..21 {
+            assert!(boost.update(cool, t(i)));
+        }
+        let standby = Temperatures {
+            gpu_c: None,
+            gpu_standby: true,
+            ..cool
+        };
+        assert!(boost.update(standby, t(21)));
+        for i in 22..42 {
+            assert!(boost.update(cool, t(i)));
+        }
+        assert!(!boost.update(cool, t(42)));
     }
 
     #[test]

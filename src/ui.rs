@@ -670,8 +670,10 @@ impl FanApp {
 
     fn curve_editor(&mut self, ui: &mut egui::Ui) {
         ui.label(
-            RichText::new("按 CPU 与 GPU 中较高的温度线性调速。独显休眠时使用 CPU 温度。")
-                .color(MUTED),
+            RichText::new(
+                "按 CPU 与 GPU 中较高的温度线性调速。缺少温度读数或独显休眠时保持当前转速目标。",
+            )
+            .color(MUTED),
         );
         let count = self.draft.curve.len();
         let mut remove = None;

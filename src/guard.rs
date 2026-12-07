@@ -6,11 +6,16 @@ use std::{
     process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc::{self, Receiver},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const DEADLINE: Duration = Duration::from_secs(8);
 const NO_WINDOW: u32 = 0x08000000;
+
+fn confirmed_until(now: Instant, age_ms: u64) -> Option<Instant> {
+    let remaining = DEADLINE.checked_sub(Duration::from_millis(age_ms))?;
+    (!remaining.is_zero()).then_some(now + remaining)
+}
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -70,6 +75,7 @@ pub fn serve() -> Result<(), String> {
     });
     let mut output = std::io::stdout().lock();
     let mut armed = false;
+    let mut expires = None::<Instant>;
     let mut reply = |msg: &str| -> bool {
         writeln!(output, "{msg}")
             .and_then(|_| output.flush())
@@ -79,25 +85,41 @@ pub fn serve() -> Result<(), String> {
         return Ok(());
     }
     loop {
-        let next = if armed {
-            receiver.recv_timeout(DEADLINE).ok()
-        } else {
-            receiver.recv().ok()
+        let next = match expires {
+            Some(deadline) if deadline <= Instant::now() => None,
+            Some(deadline) => receiver
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .ok(),
+            None => receiver.recv().ok(),
         };
         let Some(command) = next else { break };
-        let args: Vec<_> = command.split_ascii_whitespace().collect();
-        let result = match args.as_slice() {
-            ["PING"] => Ok("OK".into()),
-            ["READ"] => hw.read().and_then(|reading| {
-                serde_json::to_string(&reading)
-                    .map(|json| format!("READ {json}"))
-                    .map_err(|error| error.to_string())
-            }),
-            ["AUTO"] => recover(&mut hw).map(|()| {
+        if expires.is_some_and(|deadline| deadline <= Instant::now()) {
+            break;
+        }
+        let mut args = command.split_ascii_whitespace();
+        let operation = args.next();
+        let result = match (operation, args.next(), args.next(), args.next()) {
+            (Some("READ"), age, None, None) => {
+                if armed {
+                    if let Some(confirmed) = age
+                        .and_then(|age| age.parse().ok())
+                        .and_then(|age| confirmed_until(Instant::now(), age))
+                    {
+                        expires = Some(confirmed);
+                    }
+                }
+                hw.read().and_then(|reading| {
+                    serde_json::to_string(&reading)
+                        .map(|json| format!("READ {json}"))
+                        .map_err(|error| error.to_string())
+                })
+            }
+            (Some("AUTO"), None, None, None) => recover(&mut hw).map(|()| {
                 armed = false;
+                expires = None;
                 "OK".into()
             }),
-            ["SET", first, second] => {
+            (Some("SET"), Some(first), Some(second), None) => {
                 let target = first.parse().ok().zip(second.parse().ok());
                 match target {
                     Some((a, b)) => {
@@ -106,6 +128,7 @@ pub fn serve() -> Result<(), String> {
                         match hw.set([a, b]) {
                             Ok(()) => {
                                 armed = true;
+                                expires = Some(Instant::now() + DEADLINE);
                                 Ok("OK".into())
                             }
                             Err(error) => {
@@ -127,7 +150,7 @@ pub fn serve() -> Result<(), String> {
         if !reply(&message) {
             break;
         }
-        if armed && matches!(args.first(), Some(&("SET" | "READ"))) && failed {
+        if armed && matches!(operation, Some("SET" | "READ")) && failed {
             break;
         }
     }
@@ -141,6 +164,7 @@ pub struct Guard {
     child: Child,
     input: Option<ChildStdin>,
     replies: Receiver<String>,
+    checked: Option<Instant>,
 }
 impl Guard {
     pub fn start() -> Result<Self, String> {
@@ -166,6 +190,7 @@ impl Guard {
             child,
             input,
             replies,
+            checked: None,
         };
         guard.expect("READY")?;
         Ok(guard)
@@ -187,12 +212,16 @@ impl Guard {
         self.send(&format!("SET {} {}", rpm[0], rpm[1]))?;
         self.expect("OK")
     }
-    pub fn ping(&mut self) -> Result<(), String> {
-        self.send("PING")?;
-        self.expect("OK")
+    pub fn confirm_cycle(&mut self) {
+        self.checked = Some(Instant::now());
     }
     pub fn read(&mut self) -> Result<Reading, String> {
-        self.send("READ")?;
+        // A read alone does not certify that the earlier control decision ran.
+        if let Some(checked) = self.checked.take() {
+            self.send(&format!("READ {}", checked.elapsed().as_millis()))?;
+        } else {
+            self.send("READ")?;
+        }
         let frame = self
             .replies
             .recv_timeout(Duration::from_secs(4))
@@ -210,5 +239,21 @@ impl Drop for Guard {
         drop(self.input.take());
         // EOF asks the independent process to restore any armed session before it exits.
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heartbeat_expires_relative_to_the_confirmed_cycle() {
+        let now = Instant::now();
+        assert_eq!(
+            confirmed_until(now, 1200),
+            Some(now + Duration::from_millis(6800))
+        );
+        assert_eq!(confirmed_until(now, 8000), None);
+        assert_eq!(confirmed_until(now, u64::MAX), None);
     }
 }

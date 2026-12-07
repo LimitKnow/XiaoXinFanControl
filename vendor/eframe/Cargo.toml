@@ -131,6 +131,7 @@ default = [
     "egui-wgpu?/fragile-send-sync-non-atomic-wasm",
 ]
 default_fonts = ["egui/default_fonts"]
+native-icon-resource = []
 glow = [
     "dep:egui_glow",
     "dep:glow",
@@ -217,7 +218,6 @@ default-features = false
 version = "0.31.1"
 features = [
     "clipboard",
-    "links",
 ]
 default-features = false
 

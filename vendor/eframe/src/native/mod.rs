@@ -1,3 +1,4 @@
+#[cfg(not(all(target_os = "windows", feature = "native-icon-resource")))]
 mod app_icon;
 mod epi_integration;
 mod event_loop_context;

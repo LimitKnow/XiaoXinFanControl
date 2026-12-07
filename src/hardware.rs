@@ -1,4 +1,5 @@
-//! EC access for the verified 82L5 / GSCN40WW combination only.
+//! EC access for Lenovo 82L5 (IT8987). Verified BIOS versions allow full control;
+//! other 82L5 BIOS versions open in read-only monitoring mode.
 //! Protocol and signed module provenance are in assets/THIRD-PARTY.txt.
 
 use std::ffi::{c_char, c_void, CStr};
@@ -82,17 +83,45 @@ fn registry_string(key: &str, name: &str) -> Result<String> {
         .map_err(|_| format!("系统标识 {name} 不是有效字符串"))
 }
 
-fn check_model() -> Result<()> {
+const VERIFIED_BIOS: &[&str] = &["GSCN40WW"];
+const READ_ONLY_ERROR: &str = "当前 BIOS 版本尚未经过调速验证，仅支持只读监控";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModelAccess {
+    Full,
+    ReadOnly,
+}
+
+fn evaluate_model(maker: &str, product: &str, bios: &str) -> Result<ModelAccess> {
+    if !maker.trim().eq_ignore_ascii_case("LENOVO") || product.trim() != "82L5" {
+        return Err(format!(
+            "当前机器为 {maker} {product} / {bios}，支持的型号为联想 82L5"
+        ));
+    }
+    if VERIFIED_BIOS
+        .iter()
+        .any(|verified| bios.trim().eq_ignore_ascii_case(verified))
+    {
+        Ok(ModelAccess::Full)
+    } else {
+        Ok(ModelAccess::ReadOnly)
+    }
+}
+
+fn check_model() -> Result<ModelAccess> {
     let key = r"HARDWARE\DESCRIPTION\System\BIOS";
     let maker = registry_string(key, "SystemManufacturer")?;
     let product = registry_string(key, "SystemProductName")?;
     let bios = registry_string(key, "BIOSVersion")?;
-    if !maker.eq_ignore_ascii_case("LENOVO") || product != "82L5" || bios != "GSCN40WW" {
-        return Err(format!(
-            "当前机器为 {maker} {product} / {bios}，支持的型号为联想 82L5 / GSCN40WW"
-        ));
+    evaluate_model(&maker, &product, &bios)
+}
+
+fn check_writable(read_only: bool) -> Result<()> {
+    if read_only {
+        Err(READ_ONLY_ERROR.into())
+    } else {
+        Ok(())
     }
-    Ok(())
 }
 
 pub(crate) struct Library(Handle);
@@ -271,17 +300,19 @@ pub struct Reading {
     pub rpm: [u32; 2],
     pub firmware: [u32; 2],
     pub manual: bool,
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 // The high-address selector is shared by all LPC clients. Keep its cache in
 // the same object as the ISA lock, never across transactions or retries.
-struct EcTransaction<'a> {
+struct EcTransaction<'a, const COMBINE_PORTS: bool> {
     io: &'a PawnModule,
     _lock: BusLock<'a>,
     page: Option<u8>,
 }
 
-impl<'a> EcTransaction<'a> {
+impl<'a, const COMBINE_PORTS: bool> EcTransaction<'a, COMBINE_PORTS> {
     fn new(io: &'a PawnModule, bus: &'a NamedMutex) -> Result<Self> {
         Ok(Self {
             io,
@@ -297,20 +328,31 @@ impl<'a> EcTransaction<'a> {
         Ok(())
     }
 
+    fn indexed_out(&self, register: u8, value: u8) -> Result<()> {
+        if COMBINE_PORTS {
+            // The signed LpcIO module performs the same index/data port pair.
+            self.io.execute(
+                c"ioctl_superio_outb",
+                &[u64::from(register), u64::from(value)],
+                &mut [],
+            )?;
+        } else {
+            self.out(0x4E, register)?;
+            self.out(0x4F, value)?;
+        }
+        Ok(())
+    }
+
     fn select_address(&mut self, address: u16) -> Result<()> {
         let [hi, lo] = address.to_be_bytes();
         for (register, value) in [(0x11, hi), (0x10, lo)] {
             if register == 0x11 && self.page == Some(hi) {
                 continue;
             }
-            self.out(0x4E, 0x2E)?;
-            self.out(0x4F, register)?;
-            self.out(0x4E, 0x2F)?;
-            self.out(0x4F, value)?;
+            self.indexed_out(0x2E, register)?;
+            self.indexed_out(0x2F, value)?;
         }
-        self.out(0x4E, 0x2E)?;
-        self.out(0x4F, 0x12)?;
-        self.out(0x4E, 0x2F)?;
+        self.indexed_out(0x2E, 0x12)?;
         self.page = Some(hi);
         Ok(())
     }
@@ -318,17 +360,17 @@ impl<'a> EcTransaction<'a> {
     fn read_byte(&mut self, address: u16) -> Result<u8> {
         self.select_address(address)?;
         let mut output = [0];
-        if self.io.execute(c"ioctl_pio_inb", &[0x4F], &mut output)? != 1 || output[0] > 255 {
+        let written = if COMBINE_PORTS {
+            self.io
+                .execute(c"ioctl_superio_inb", &[0x2F], &mut output)?
+        } else {
+            self.out(0x4E, 0x2F)?;
+            self.io.execute(c"ioctl_pio_inb", &[0x4F], &mut output)?
+        };
+        if written != 1 || output[0] > 255 {
             return Err(format!("读取 EC 0x{address:04X} 返回无效数据"));
         }
         Ok(output[0] as u8)
-    }
-
-    fn write_byte(&mut self, address: u16, value: u8) -> Result<()> {
-        // Always program the entire target address before any data write.
-        self.page = None;
-        self.select_address(address)?;
-        self.out(0x4F, value)
     }
 
     fn rpm(&mut self, address: u16) -> Result<u32> {
@@ -346,6 +388,31 @@ impl<'a> EcTransaction<'a> {
             }
         }
         Err("风扇转速尚未稳定，无法获取一致的测速读数".into())
+    }
+
+    fn fan_speeds(&mut self) -> Result<[u32; 2]> {
+        Ok([self.rpm(TACH[0])?, self.rpm(TACH[1])?])
+    }
+
+    fn reading(&mut self, read_only: bool) -> Result<Reading> {
+        Ok(Reading {
+            rpm: self.fan_speeds()?,
+            firmware: [
+                u32::from(self.read_byte(FIRMWARE_TARGET[0])?) * 100,
+                u32::from(self.read_byte(FIRMWARE_TARGET[1])?) * 100,
+            ],
+            manual: self.read_byte(FLAGS)? & MANUAL_BIT != 0,
+            read_only,
+        })
+    }
+}
+
+impl EcTransaction<'_, false> {
+    fn write_byte(&mut self, address: u16, value: u8) -> Result<()> {
+        // Keep the original port calls for control writes and their readbacks.
+        self.page = None;
+        self.select_address(address)?;
+        self.indexed_out(0x2F, value)
     }
 
     fn switch_manual(&mut self, enabled: bool) -> Result<()> {
@@ -369,18 +436,20 @@ pub struct Hardware {
     io: PawnModule,
     bus: NamedMutex,
     owns_manual: bool,
+    read_only: bool,
 }
 
 impl Hardware {
     pub fn open() -> Result<Self> {
-        check_model()?;
+        let read_only = check_model()? == ModelAccess::ReadOnly;
         let ec = Self {
             io: PawnModule::load(include_bytes!("../assets/LpcIO.bin"))?,
             bus: NamedMutex::open(r"Global\Access_ISABUS.HTP.Method")?,
             owns_manual: false,
+            read_only,
         };
         {
-            let mut tx = EcTransaction::new(&ec.io, &ec.bus)?;
+            let mut tx = EcTransaction::<false>::new(&ec.io, &ec.bus)?;
             ec.io.execute(c"ioctl_select_slot", &[1], &mut [])?;
             let chip = u16::from_be_bytes([tx.read_byte(0x2000)?, tx.read_byte(0x2001)?]);
             if chip != 0x8987 {
@@ -391,18 +460,15 @@ impl Hardware {
     }
 
     pub fn read(&self) -> Result<Reading> {
-        let mut tx = EcTransaction::new(&self.io, &self.bus)?;
-        Ok(Reading {
-            rpm: [tx.rpm(TACH[0])?, tx.rpm(TACH[1])?],
-            firmware: [
-                u32::from(tx.read_byte(FIRMWARE_TARGET[0])?) * 100,
-                u32::from(tx.read_byte(FIRMWARE_TARGET[1])?) * 100,
-            ],
-            manual: tx.read_byte(FLAGS)? & MANUAL_BIT != 0,
-        })
+        EcTransaction::<true>::new(&self.io, &self.bus)?.reading(self.read_only)
+    }
+
+    pub fn read_tachometers(&self) -> Result<[u32; 2]> {
+        EcTransaction::<true>::new(&self.io, &self.bus)?.fan_speeds()
     }
 
     pub fn set(&mut self, rpm: [u32; 2]) -> Result<()> {
+        check_writable(self.read_only)?;
         if rpm
             .iter()
             .any(|v| !(MIN_RPM..=MAX_RPM).contains(v) || v % 100 != 0)
@@ -412,7 +478,7 @@ impl Hardware {
             ));
         }
         let write_result = {
-            let mut tx = EcTransaction::new(&self.io, &self.bus)?;
+            let mut tx = EcTransaction::<false>::new(&self.io, &self.bus)?;
             if !self.owns_manual && tx.read_byte(FLAGS)? & MANUAL_BIT != 0 {
                 return Err(
                     "已有手动控制，请先释放其他控制程序，或明确选择恢复固件自动控制".into(),
@@ -450,7 +516,7 @@ impl Hardware {
     }
 
     fn release_once(&self) -> Result<()> {
-        let mut tx = EcTransaction::new(&self.io, &self.bus)?;
+        let mut tx = EcTransaction::<false>::new(&self.io, &self.bus)?;
         if tx.read_byte(FLAGS)? & MANUAL_BIT == 0 && !self.owns_manual {
             return Ok(());
         }
@@ -468,6 +534,7 @@ impl Hardware {
 
     /// Explicit recovery also releases a previous process's abandoned mode.
     pub fn release(&mut self) -> Result<()> {
+        check_writable(self.read_only)?;
         let mut result = self.release_once();
         for _ in 0..2 {
             if result.is_ok() {
@@ -492,5 +559,45 @@ impl Drop for Hardware {
         if self.owns_manual {
             let _ = self.release();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_check_allows_verified_bios_full_and_other_82l5_bios_read_only() {
+        assert_eq!(
+            evaluate_model("LENOVO", "82L5", "GSCN40WW"),
+            Ok(ModelAccess::Full)
+        );
+        assert_eq!(
+            evaluate_model("lenovo", "82L5", "gscn40ww"),
+            Ok(ModelAccess::Full)
+        );
+        assert_eq!(
+            evaluate_model("LENOVO", "82L5", "GSCN39WW"),
+            Ok(ModelAccess::ReadOnly)
+        );
+        assert_eq!(
+            evaluate_model("LENOVO", "82L5", "GSCN41WW"),
+            Ok(ModelAccess::ReadOnly)
+        );
+        assert!(evaluate_model("LENOVO", "82JQ", "GSCN40WW").is_err());
+        assert!(evaluate_model("DELL", "82L5", "GSCN40WW").is_err());
+    }
+
+    #[test]
+    fn read_only_guard_blocks_ec_writes_and_reading_defaults_writable() {
+        assert!(check_writable(false).is_ok());
+        assert_eq!(
+            check_writable(true),
+            Err("当前 BIOS 版本尚未经过调速验证，仅支持只读监控".into())
+        );
+        let decoded: Reading =
+            serde_json::from_str(r#"{"rpm":[2400,2500],"firmware":[2400,2500],"manual":false}"#)
+                .unwrap();
+        assert!(!decoded.read_only);
     }
 }

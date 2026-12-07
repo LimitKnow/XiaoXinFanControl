@@ -148,6 +148,11 @@ pub trait App {
     /// (A "viewport" in egui means an native OS window).
     fn update(&mut self, ctx: &egui::Context, frame: &mut Frame);
 
+    /// Called by the Windows Glow backend on root-window minimize or restore events,
+    /// including when the minimized window does not repaint.
+    #[cfg(target_os = "windows")]
+    fn on_window_minimized(&mut self, _minimized: bool) {}
+
     /// Get a handle to the app.
     ///
     /// Can be used from web to interact or other external context.

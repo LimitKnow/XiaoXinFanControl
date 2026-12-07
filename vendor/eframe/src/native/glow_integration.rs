@@ -757,6 +757,26 @@ impl GlowWinitRunning<'_> {
         let mut glutin = self.glutin.borrow_mut();
         let viewport_id = glutin.viewport_from_window.get(&window_id).copied();
 
+        #[cfg(target_os = "windows")]
+        if viewport_id == Some(ViewportId::ROOT)
+            && matches!(
+                event,
+                winit::event::WindowEvent::Focused(_)
+                    | winit::event::WindowEvent::Resized(_)
+                    | winit::event::WindowEvent::Occluded(_)
+            )
+        {
+            if let Some(window) = glutin
+                .viewports
+                .get(&ViewportId::ROOT)
+                .and_then(|viewport| viewport.window.as_ref())
+            {
+                if let Some(minimized) = window.is_minimized() {
+                    self.app.on_window_minimized(minimized);
+                }
+            }
+        }
+
         // On Windows, if a window is resized by the user, it should repaint synchronously, inside the
         // event handler.
         //

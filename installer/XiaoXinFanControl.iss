@@ -7,6 +7,9 @@
 #ifndef DaemonPayloadPath
   #error DaemonPayloadPath must be passed by Build-Installer.ps1
 #endif
+#ifndef PawnIOSourcePath
+  #error PawnIOSourcePath must be passed by Build-Installer.ps1
+#endif
 
 #ifdef SetupQA
   #define ProductKey "XiaoXinFanControl-SetupQA"
@@ -65,7 +68,8 @@ Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\THIRD-PARTY.txt"; DestDir: "{app}\assets"; Flags: ignoreversion
 Source: "..\assets\LpcIO.COPYING"; DestDir: "{app}\assets"; Flags: ignoreversion
 Source: "..\assets\AMDFamily17-NOTICE.txt"; DestDir: "{app}\assets"; Flags: ignoreversion
-Source: "..\third-party\pawnio\*"; DestDir: "{app}\third-party\pawnio"; Flags: ignoreversion recursesubdirs
+Source: "{#PawnIOSourcePath}"; DestDir: "{app}\third-party\pawnio"; Flags: ignoreversion
+Source: "..\third-party\pawnio\SOURCES.md"; DestDir: "{app}\third-party\pawnio"; Flags: ignoreversion
 Source: "..\third-party\rust\*"; DestDir: "{app}\third-party\rust"; Flags: ignoreversion recursesubdirs
 
 [Registry]
@@ -84,6 +88,9 @@ Filename: "{app}\XiaoXinFanControl.exe"; Description: "打开小新风扇控制"
 const
   AppExe = 'XiaoXinFanControl.exe';
   DaemonExe = 'XiaoXinFanControlDaemon.exe';
+  AppMutexNames = 'Local\XiaoXinFanControl.UI,Global\XiaoXinFanControl_82L5_Controller_v1';
+  TrayWindowClass = 'XiaoXinFanControl.Tray';
+  WM_CLOSE = $0010;
   PawnIOUrl = 'https://github.com/namazso/PawnIO.Setup/releases/download/2.2.0/PawnIO_setup.exe';
   PawnIOHash = '1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032';
 
@@ -207,6 +214,19 @@ begin
   Result := PawnIORestartNeeded;
 end;
 
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  SourceDir: String;
+begin
+  if CurStep <> ssPostInstall then
+    Exit;
+  SourceDir := ExpandConstant('{app}\third-party\pawnio');
+  if HasReparseAncestor(SourceDir) or not FileExists(SourceDir + '\PawnIO.Modules-source.tar.xz') then
+    Exit;
+  DeleteFile(SourceDir + '\PawnIO.Modules-0.2.9-source.zip');
+  DeleteFile(SourceDir + '\PawnIO.Modules-0.2.11-source.zip');
+end;
+
 procedure RemoveStartupTasks;
 var
   Service, RootFolder, Tasks, Task, Definition, Action: Variant;
@@ -236,6 +256,59 @@ begin
   except
     Log('Could not query or remove this installation''s logon task: ' + GetExceptionMessage);
   end;
+end;
+
+#ifndef SetupQA
+function CloseRunningInstance(Silent: Boolean): Boolean;
+var
+  Wnd: HWND;
+  Attempt: Integer;
+begin
+  Result := True;
+  if not CheckForMutexes(AppMutexNames) then
+    Exit;
+
+  if not Silent then begin
+    if MsgBox('检测到小新风扇控制正在运行，是否自动交还固件风扇控制并关闭旧版以继续？',
+        mbConfirmation, MB_YESNO) <> IDYES then begin
+      Result := False;
+      Exit;
+    end;
+  end;
+
+  Wnd := FindWindowByClassName(TrayWindowClass);
+  if Wnd <> 0 then
+    PostMessage(Wnd, WM_CLOSE, 0, 0);
+
+  for Attempt := 1 to 50 do begin
+    Sleep(100);
+    if not CheckForMutexes(AppMutexNames) then
+      Exit;
+  end;
+
+  if not Silent then
+    MsgBox('旧版小新风扇控制未能在 5 秒内退出，请手动在系统托盘退出后重试。',
+      mbError, MB_OK);
+  Result := False;
+end;
+#endif
+
+function InitializeSetup(): Boolean;
+begin
+#ifdef SetupQA
+  Result := True;
+#else
+  Result := CloseRunningInstance(WizardSilent);
+#endif
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+#ifdef SetupQA
+  Result := True;
+#else
+  Result := CloseRunningInstance(UninstallSilent);
+#endif
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

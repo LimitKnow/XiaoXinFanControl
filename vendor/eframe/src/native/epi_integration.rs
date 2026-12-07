@@ -165,6 +165,7 @@ pub struct EpiIntegration {
     can_drag_window: bool,
     #[cfg(feature = "persistence")]
     persist_window: bool,
+    #[cfg(not(all(target_os = "windows", feature = "native-icon-resource")))]
     app_icon_setter: super::app_icon::AppTitleIconSetter,
 }
 
@@ -173,8 +174,8 @@ impl EpiIntegration {
     pub fn new(
         egui_ctx: egui::Context,
         window: &winit::window::Window,
-        app_name: &str,
-        native_options: &crate::NativeOptions,
+        _app_name: &str,
+        _native_options: &crate::NativeOptions,
         storage: Option<Box<dyn epi::Storage>>,
         #[cfg(feature = "glow")] gl: Option<std::sync::Arc<glow::Context>>,
         #[cfg(feature = "glow")] glow_register_native_texture: Option<
@@ -195,18 +196,20 @@ impl EpiIntegration {
             raw_window_handle: window.window_handle().map(|h| h.as_raw()),
         };
 
-        let icon = native_options
+        #[cfg(not(all(target_os = "windows", feature = "native-icon-resource")))]
+        let icon = _native_options
             .viewport
             .icon
             .clone()
             .unwrap_or_else(|| std::sync::Arc::new(load_default_egui_icon()));
 
+        #[cfg(not(all(target_os = "windows", feature = "native-icon-resource")))]
         let app_icon_setter = super::app_icon::AppTitleIconSetter::new(
-            native_options
+            _native_options
                 .viewport
                 .title
                 .clone()
-                .unwrap_or_else(|| app_name.to_owned()),
+                .unwrap_or_else(|| _app_name.to_owned()),
             Some(icon),
         );
 
@@ -218,7 +221,8 @@ impl EpiIntegration {
             close: false,
             can_drag_window: false,
             #[cfg(feature = "persistence")]
-            persist_window: native_options.persist_window,
+            persist_window: _native_options.persist_window,
+            #[cfg(not(all(target_os = "windows", feature = "native-icon-resource")))]
             app_icon_setter,
             beginning: Instant::now(),
             is_first_frame: true,
@@ -253,6 +257,7 @@ impl EpiIntegration {
     }
 
     pub fn pre_update(&mut self) {
+        #[cfg(not(all(target_os = "windows", feature = "native-icon-resource")))]
         self.app_icon_setter.update();
     }
 
@@ -358,6 +363,7 @@ impl EpiIntegration {
     }
 }
 
+#[cfg(not(all(target_os = "windows", feature = "native-icon-resource")))]
 fn load_default_egui_icon() -> egui::IconData {
     profiling::function_scope!();
     crate::icon_data::from_png_bytes(&include_bytes!("../../data/icon.png")[..]).unwrap()

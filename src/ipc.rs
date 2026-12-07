@@ -1,4 +1,6 @@
-use crate::engine::{Reply, Request};
+#[cfg(feature = "gui")]
+use crate::engine::Reply;
+use crate::engine::{EngineHandle, Request};
 use serde::{de::DeserializeOwned, Serialize};
 use std::{
     io::{self, ErrorKind},
@@ -41,6 +43,7 @@ use windows_sys::Win32::{
 };
 
 const MAX_FRAME: usize = 16 * 1024;
+const IDLE_IO: Duration = Duration::from_secs(6);
 const REQUEST_IO: Duration = Duration::from_secs(2);
 #[cfg(feature = "gui")]
 const RESPONSE_IO: Duration = Duration::from_secs(9);
@@ -49,9 +52,10 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
-fn pipe_name(daemon_pid: u32) -> Vec<u16> {
+fn pipe_name(daemon_pid: u32, diagnostic: bool) -> Vec<u16> {
+    let role = if diagnostic { "Diagnostic" } else { "Panel" };
     wide(&format!(
-        r"\\.\pipe\XiaoXinFanControl.Panel.v1.{daemon_pid}"
+        r"\\.\pipe\XiaoXinFanControl.{role}.v2.{daemon_pid}"
     ))
 }
 
@@ -63,7 +67,7 @@ fn event() -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
-fn create_pipe() -> io::Result<OwnedHandle> {
+fn create_pipe(diagnostic: bool) -> io::Result<OwnedHandle> {
     // Both executables run elevated. Filtered administrator tokens cannot use
     // this DACL, and lower-integrity processes cannot send control commands.
     let policy = wide("D:P(A;;GA;;;SY)(A;;GA;;;BA)S:(ML;;NW;;;HI)");
@@ -84,7 +88,16 @@ fn create_pipe() -> io::Result<OwnedHandle> {
         lpSecurityDescriptor: descriptor,
         bInheritHandle: 0,
     };
-    let name = pipe_name(std::process::id());
+    let result = open_listener(diagnostic, &security);
+    unsafe { LocalFree(descriptor) };
+    result
+}
+
+fn open_listener(
+    diagnostic: bool,
+    security: *const SECURITY_ATTRIBUTES,
+) -> io::Result<OwnedHandle> {
+    let name = pipe_name(std::process::id(), diagnostic);
     let handle = unsafe {
         CreateNamedPipeW(
             name.as_ptr(),
@@ -94,26 +107,24 @@ fn create_pipe() -> io::Result<OwnedHandle> {
             MAX_FRAME as u32,
             MAX_FRAME as u32,
             REQUEST_IO.as_millis() as u32,
-            &security,
+            security,
         )
     };
-    let result = if handle == INVALID_HANDLE_VALUE {
+    if handle == INVALID_HANDLE_VALUE {
         Err(io::Error::last_os_error())
     } else {
         Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
-    };
-    unsafe { LocalFree(descriptor) };
-    result
+    }
 }
 
 struct Pipe<'a> {
-    handle: &'a OwnedHandle,
+    handle: OwnedHandle,
     ready: OwnedHandle,
     stop: Option<&'a OwnedHandle>,
 }
 
 impl<'a> Pipe<'a> {
-    fn new(handle: &'a OwnedHandle, stop: Option<&'a OwnedHandle>) -> io::Result<Self> {
+    fn new(handle: OwnedHandle, stop: Option<&'a OwnedHandle>) -> io::Result<Self> {
         Ok(Self {
             handle,
             ready: event()?,
@@ -216,6 +227,23 @@ impl<'a> Pipe<'a> {
         Ok(())
     }
 
+    fn receive_with_timeouts<T: DeserializeOwned>(
+        &self,
+        header_timeout: Duration,
+        body_timeout: Duration,
+    ) -> io::Result<T> {
+        let mut header = [0; 4];
+        self.read_exact(&mut header, Instant::now() + header_timeout)?;
+        let size = u32::from_le_bytes(header) as usize;
+        if size == 0 || size > MAX_FRAME {
+            return Err(io::Error::new(ErrorKind::InvalidData, "消息长度无效"));
+        }
+        let mut body = vec![0; size];
+        self.read_exact(&mut body, Instant::now() + body_timeout)?;
+        serde_json::from_slice(&body).map_err(io::Error::other)
+    }
+
+    #[cfg(feature = "gui")]
     fn receive<T: DeserializeOwned>(&self, timeout: Duration) -> io::Result<T> {
         let deadline = Instant::now() + timeout;
         let mut header = [0; 4];
@@ -246,14 +274,35 @@ pub struct Server {
 }
 
 impl Server {
-    pub fn start(reply: impl Fn(Request) -> Reply + Send + 'static) -> io::Result<Self> {
-        let handle = create_pipe()?;
+    pub fn start(engine: EngineHandle, diagnostic: bool) -> io::Result<Self> {
+        Self::serve(create_pipe(diagnostic)?, engine, diagnostic, IDLE_IO)
+    }
+
+    #[cfg(all(test, feature = "gui"))]
+    pub(crate) fn start_test(engine: EngineHandle) -> io::Result<Self> {
+        Self::start_test_with_idle(engine, IDLE_IO)
+    }
+
+    #[cfg(all(test, feature = "gui"))]
+    pub(crate) fn start_test_with_idle(
+        engine: EngineHandle,
+        idle_timeout: Duration,
+    ) -> io::Result<Self> {
+        Self::serve(open_listener(false, null())?, engine, false, idle_timeout)
+    }
+
+    fn serve(
+        handle: OwnedHandle,
+        engine: EngineHandle,
+        diagnostic: bool,
+        idle_timeout: Duration,
+    ) -> io::Result<Self> {
         let stop = Arc::new(event()?);
         let stopped = Arc::clone(&stop);
         let worker = thread::Builder::new()
             .name("fan-ipc".into())
             .spawn(move || {
-                let Ok(pipe) = Pipe::new(&handle, Some(&stopped)) else {
+                let Ok(pipe) = Pipe::new(handle, Some(&stopped)) else {
                     return;
                 };
                 loop {
@@ -266,19 +315,39 @@ impl Server {
                         match error.raw_os_error() {
                             Some(code) if code == ERROR_PIPE_CONNECTED as i32 => {}
                             Some(code) if code == ERROR_NO_DATA as i32 => {
-                                unsafe { DisconnectNamedPipe(handle.as_raw_handle()) };
+                                unsafe { DisconnectNamedPipe(pipe.handle.as_raw_handle()) };
                                 continue;
                             }
                             _ => break,
                         }
                     }
-                    if let Ok(request) = pipe.receive(REQUEST_IO) {
-                        if pipe.send(&reply(request)).is_ok() {
-                            // Keep the connection until the peer has read the response.
-                            let _ = pipe.read_exact(&mut [0], Instant::now() + REQUEST_IO);
+                    let mut subscription = None;
+                    let mut last = None;
+                    while let Ok(request) = pipe.receive_with_timeouts(idle_timeout, REQUEST_IO) {
+                        if matches!(request, Request::Watch(_) | Request::Poll(_))
+                            && subscription.is_none()
+                        {
+                            subscription = Some(engine.observe());
+                        }
+                        let reply = engine.respond(request, last);
+                        last = reply
+                            .snapshot
+                            .as_ref()
+                            .map(|snapshot| snapshot.sequence)
+                            .or(last);
+                        let mut acknowledgement = [0];
+                        if pipe.send(&reply).is_err()
+                            || pipe
+                                .read_exact(&mut acknowledgement, Instant::now() + REQUEST_IO)
+                                .is_err()
+                            || acknowledgement != [1]
+                            || diagnostic
+                        {
+                            break;
                         }
                     }
-                    unsafe { DisconnectNamedPipe(handle.as_raw_handle()) };
+                    drop(subscription);
+                    unsafe { DisconnectNamedPipe(pipe.handle.as_raw_handle()) };
                 }
             })?;
         Ok(Self {
@@ -298,36 +367,44 @@ impl Drop for Server {
 }
 
 #[cfg(feature = "gui")]
-pub fn call(daemon_pid: u32, request: &Request) -> io::Result<Reply> {
-    let name = pipe_name(daemon_pid);
-    unsafe { WaitNamedPipeW(name.as_ptr(), 250) };
-    let handle = unsafe {
-        CreateFileW(
-            name.as_ptr(),
-            GENERIC_READ | FILE_WRITE_DATA,
-            0,
-            null(),
-            OPEN_EXISTING,
-            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-            null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
+pub(crate) struct Client(Pipe<'static>);
+
+#[cfg(feature = "gui")]
+impl Client {
+    pub fn open(daemon_pid: u32, diagnostic: bool) -> io::Result<Self> {
+        let name = pipe_name(daemon_pid, diagnostic);
+        unsafe { WaitNamedPipeW(name.as_ptr(), 250) };
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ | FILE_WRITE_DATA,
+                0,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        let mut peer = 0;
+        if unsafe { GetNamedPipeServerProcessId(handle.as_raw_handle(), &mut peer) } == 0
+            || peer != daemon_pid
+        {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "无法确认风扇后台进程",
+            ));
+        }
+        Ok(Self(Pipe::new(handle, None)?))
     }
-    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-    let mut peer = 0;
-    if unsafe { GetNamedPipeServerProcessId(handle.as_raw_handle(), &mut peer) } == 0
-        || peer != daemon_pid
-    {
-        return Err(io::Error::new(
-            ErrorKind::PermissionDenied,
-            "无法确认风扇后台进程",
-        ));
+
+    pub fn call(&self, request: &Request) -> io::Result<Reply> {
+        self.0.send(request)?;
+        let reply = self.0.receive(RESPONSE_IO)?;
+        self.0.write_all(&[1], Instant::now() + REQUEST_IO)?;
+        Ok(reply)
     }
-    let pipe = Pipe::new(&handle, None)?;
-    pipe.send(request)?;
-    let reply = pipe.receive(RESPONSE_IO)?;
-    let _ = pipe.write_all(&[1], Instant::now() + REQUEST_IO);
-    Ok(reply)
 }

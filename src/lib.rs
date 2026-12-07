@@ -48,21 +48,25 @@ pub fn run() {
                     .and_then(|arg| arg.to_str()?.parse().ok())
                     .ok_or("需要后台进程编号")?;
                 let output = args.next().ok_or("需要诊断文件路径")?;
-                let mut reply =
-                    ipc::call(pid, &engine::Request::Snapshot).map_err(|err| err.to_string())?;
+                let call = |request: &engine::Request| {
+                    ipc::Client::open(pid, true)
+                        .and_then(|client| client.call(request))
+                        .map_err(|err| err.to_string())
+                };
+                let mut reply = call(&engine::Request::Watch(None))?;
                 if args.next().as_deref().and_then(|arg| arg.to_str()) == Some("--manual-test") {
                     let snapshot = reply.snapshot.as_ref().ok_or("后台尚无读数")?;
-                    let reading = snapshot.reading.ok_or("风扇暂时不可读取")?;
-                    if snapshot.mode != control::Mode::Automatic
+                    let state = &snapshot.telemetry;
+                    let reading = state.reading.ok_or("风扇暂时不可读取")?;
+                    if state.mode != control::Mode::Automatic
                         || reading.manual
                         || reading.rpm[0].max(reading.firmware[0]) > 3800
                         || reading.rpm[1].max(reading.firmware[1]) > 4200
-                        || !snapshot.temps.control_c().is_some_and(|temp| temp < 84.)
+                        || !state.temps.control_c().is_some_and(|temp| temp < 84.)
                     {
                         return Err("当前读数超出短时调速验收范围".into());
                     }
-                    reply = ipc::call(pid, &engine::Request::Manual([3800, 4200]))
-                        .map_err(|err| err.to_string())?;
+                    reply = call(&engine::Request::Manual([3800, 4200]))?;
                     reply.result.clone()?;
                 }
                 let snapshot = serde_json::to_vec_pretty(&reply).map_err(|err| err.to_string())?;
@@ -100,7 +104,7 @@ pub fn run() {
                     .and_then(|value| value.to_str()?.parse::<u32>().ok())
                     .filter(|pid| *pid != 0)
                     .ok_or("需要有效的后台进程编号")?;
-                ui::run(engine::Panel::connect(daemon_pid)?)
+                ui::run(move |ctx| engine::Panel::connect(daemon_pid, ctx.clone()))
             })();
             if let Err(error) = result {
                 show_error(&error);
@@ -158,23 +162,12 @@ fn verify_startup(path: Option<std::ffi::OsString>) {
 }
 
 #[cfg(feature = "gui")]
-fn window_icon() -> std::sync::Arc<eframe::egui::IconData> {
-    const SIZE: usize = 64;
-    const PIXELS: &[u8; 4 * SIZE * SIZE] = include_bytes!("../assets/fan-app.rgba");
-    std::sync::Arc::new(eframe::egui::IconData {
-        rgba: PIXELS.to_vec(),
-        width: SIZE as u32,
-        height: SIZE as u32,
-    })
-}
-
-#[cfg(feature = "gui")]
 fn diagnostic(path: Option<std::ffi::OsString>, verify: bool) {
     use std::io::Write;
     let result = (|| -> Result<(), String> {
         let path = path.ok_or("需要指定诊断报告路径")?;
         let mut log = std::fs::File::create(path).map_err(|e| e.to_string())?;
-        let mut controller = control::Controller::new();
+        let mut controller = control::Controller::new(true);
         std::thread::sleep(std::time::Duration::from_millis(1800));
         controller.tick();
         writeln!(

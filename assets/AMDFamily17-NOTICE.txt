@@ -5,7 +5,7 @@ License: LGPL-2.1-or-later. See LpcIO.COPYING in this directory.
 
 This unmodified signed PawnIO module was extracted from the embedded resources
 of LibreHardwareMonitorLib.dll. The application uses ioctl_read_smn to read the
-processor temperature on the AMD Ryzen 7 5800H.
+processor temperature on AMD Family 19h (Zen 3) processors.
 
 Source: https://github.com/namazso/PawnIO.Modules/blob/master/AMDFamily17.p
 Corresponding revision: 3cba9cbcbf01824c39d0bfd1ca33f72f98e9d2e6 (0.2.9)

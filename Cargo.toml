@@ -1,6 +1,6 @@
 [package]
 name = "xiaoxin-fan"
-version = "1.2.2"
+version = "1.4.0"
 edition = "2021"
 description = "Lenovo 82L5 dual-fan control for Windows"
 license-file = "LICENSE"
@@ -19,18 +19,20 @@ test = false
 
 [features]
 default = ["gui"]
-gui = ["dep:eframe"]
+gui = ["dep:eframe", "dep:raw-window-handle"]
 live-verification = ["gui"]
 
 [dependencies]
-eframe = { version = "=0.31.1", optional = true, default-features = false, features = ["glow"] }
+eframe = { version = "=0.31.1", optional = true, default-features = false, features = ["glow", "native-icon-resource"] }
+raw-window-handle = { version = "0.6", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-windows-sys = { version = "0.61", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Properties", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Power", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Properties", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Ole", "Win32_System_Pipes", "Win32_System_Power", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 strip = true
-lto = "thin"
+opt-level = "s"
+lto = "fat"
 codegen-units = 1
 panic = "abort"
 

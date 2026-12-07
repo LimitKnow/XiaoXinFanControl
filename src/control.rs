@@ -5,8 +5,10 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    fs, io,
-    path::PathBuf,
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -18,13 +20,20 @@ pub enum Mode {
     Curve,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Point {
     pub temp: i32,
     pub rpm: [u32; 2],
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Profile {
+    pub name: String,
+    pub manual: [u32; 2],
+    pub curve: Vec<Point>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Settings {
     pub manual: [u32; 2],
     pub curve: Vec<Point>,
@@ -32,38 +41,198 @@ pub struct Settings {
     pub resume_on_launch: bool,
     #[serde(default)]
     pub last_mode: Mode,
+    #[serde(default)]
+    pub profiles: Vec<Profile>,
+    #[serde(default)]
+    pub active_profile: usize,
+}
+
+impl Settings {
+    pub fn builtin_profiles() -> Vec<Profile> {
+        vec![
+            Profile {
+                name: "静音".into(),
+                manual: [2600, 2600],
+                curve: vec![
+                    Point {
+                        temp: 45,
+                        rpm: [2200, 2200],
+                    },
+                    Point {
+                        temp: 60,
+                        rpm: [2700, 2700],
+                    },
+                    Point {
+                        temp: 72,
+                        rpm: [3600, 3600],
+                    },
+                    Point {
+                        temp: 82,
+                        rpm: [4900, 5000],
+                    },
+                    Point {
+                        temp: 88,
+                        rpm: [6200, 6300],
+                    },
+                ],
+            },
+            Profile {
+                name: "均衡".into(),
+                manual: [3500, 3700],
+                curve: vec![
+                    Point {
+                        temp: 40,
+                        rpm: [2700, 2600],
+                    },
+                    Point {
+                        temp: 55,
+                        rpm: [3300, 3300],
+                    },
+                    Point {
+                        temp: 68,
+                        rpm: [4400, 4500],
+                    },
+                    Point {
+                        temp: 80,
+                        rpm: [5800, 5900],
+                    },
+                    Point {
+                        temp: 88,
+                        rpm: [6800, 6900],
+                    },
+                ],
+            },
+            Profile {
+                name: "强冷".into(),
+                manual: [5200, 5400],
+                curve: vec![
+                    Point {
+                        temp: 35,
+                        rpm: [3200, 3200],
+                    },
+                    Point {
+                        temp: 50,
+                        rpm: [4200, 4300],
+                    },
+                    Point {
+                        temp: 65,
+                        rpm: [5400, 5500],
+                    },
+                    Point {
+                        temp: 76,
+                        rpm: [6500, 6600],
+                    },
+                    Point {
+                        temp: 85,
+                        rpm: [7300, 7300],
+                    },
+                ],
+            },
+        ]
+    }
+
+    pub fn ensure_profiles(&mut self) {
+        if self.profiles.is_empty() {
+            let mut profiles = Self::builtin_profiles();
+            if let Some(index) = profiles
+                .iter()
+                .position(|profile| profile.manual == self.manual && profile.curve == self.curve)
+            {
+                self.profiles = profiles;
+                self.active_profile = index;
+            } else {
+                profiles.insert(
+                    0,
+                    Profile {
+                        name: "默认配置".into(),
+                        manual: self.manual,
+                        curve: self.curve.clone(),
+                    },
+                );
+                self.profiles = profiles;
+                self.active_profile = 0;
+            }
+        }
+        if self.active_profile >= self.profiles.len() {
+            self.active_profile = 0;
+        }
+        for (index, profile) in self.profiles.iter_mut().enumerate() {
+            if profile.name.trim().is_empty() {
+                profile.name = format!("预设 {}", index + 1);
+            }
+        }
+        let active = &self.profiles[self.active_profile];
+        self.manual = active.manual;
+        self.curve = active.curve.clone();
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn sync_active_profile(&mut self) {
+        if self.profiles.is_empty() {
+            self.ensure_profiles();
+        }
+        if self.active_profile >= self.profiles.len() {
+            self.active_profile = 0;
+        }
+        if let Some(profile) = self.profiles.get_mut(self.active_profile) {
+            profile.manual = self.manual;
+            profile.curve = self.curve.clone();
+        }
+    }
+
+    pub fn select_profile(&mut self, index: usize) -> bool {
+        let Some(profile) = self.profiles.get(index) else {
+            return false;
+        };
+        self.active_profile = index;
+        self.manual = profile.manual;
+        self.curve = profile.curve.clone();
+        true
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn has_unsaved_tuning(&self, saved: &Self) -> bool {
+        self.manual != saved.manual
+            || self.curve != saved.curve
+            || self.profiles != saved.profiles
+            || self.active_profile != saved.active_profile
+    }
 }
 
 impl Default for Settings {
     fn default() -> Self {
+        let profiles = Self::builtin_profiles();
+        let active_profile = 1;
+        let active = &profiles[active_profile];
         Self {
-            manual: [3500, 3700],
+            manual: active.manual,
+            curve: active.curve.clone(),
             resume_on_launch: false,
             last_mode: Mode::Automatic,
-            curve: vec![
-                Point {
-                    temp: 40,
-                    rpm: [2700, 2600],
-                },
-                Point {
-                    temp: 55,
-                    rpm: [3300, 3300],
-                },
-                Point {
-                    temp: 68,
-                    rpm: [4400, 4500],
-                },
-                Point {
-                    temp: 80,
-                    rpm: [5800, 5900],
-                },
-                Point {
-                    temp: 88,
-                    rpm: [6800, 6900],
-                },
-            ],
+            profiles,
+            active_profile,
         }
     }
+}
+
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let serial = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+    let temporary = path.with_extension(format!("{}.{serial}.tmp", std::process::id()));
+    let result = (|| {
+        let mut file = fs::File::create(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 fn valid_targets(rpm: [u32; 2]) -> Result<(), String> {
@@ -179,7 +348,7 @@ impl CurveResponse {
 
 fn hot(temps: Temperatures) -> bool {
     temps.cpu_c.is_some_and(|t| t >= CPU_BOOST_TEMP)
-        || temps.gpu_c.is_some_and(|t| t >= GPU_BOOST_TEMP)
+        || (!temps.gpu_absent && temps.gpu_c.is_some_and(|t| t >= GPU_BOOST_TEMP))
 }
 
 #[derive(Default)]
@@ -210,7 +379,7 @@ impl ThermalBoost {
             self.cool_since = None;
         }
         let cool = temps.cpu_c.is_some_and(|t| t <= CPU_BOOST_TEMP - 5.)
-            && temps.gpu_c.is_some_and(|t| t <= GPU_BOOST_TEMP - 5.);
+            && (temps.gpu_absent || temps.gpu_c.is_some_and(|t| t <= GPU_BOOST_TEMP - 5.));
         if !cool {
             self.cool_since = None;
             return false;
@@ -268,11 +437,11 @@ pub struct Controller {
 }
 
 impl Controller {
-    pub fn new() -> Self {
-        let mut controller = Self {
+    pub fn new(monitoring: bool) -> Self {
+        Self {
             hw: None,
             guard: None,
-            monitor: SensorMonitor::start(),
+            monitor: SensorMonitor::start(monitoring),
             control: Control::Automatic,
             slow_since: [None; 2],
             response: CurveResponse::default(),
@@ -282,22 +451,46 @@ impl Controller {
             reading: None,
             temps: Temperatures::default(),
             applied: [0; 2],
-        };
-        controller.tick();
-        controller
+        }
+    }
+
+    pub fn set_monitoring(&self, monitoring: bool) -> bool {
+        self.monitor.set_active(monitoring)
+    }
+
+    pub fn wait_for_temperatures(&self) {
+        self.wait_for_temperatures_bounded(Duration::from_secs(3));
+    }
+
+    pub fn wait_for_temperatures_bounded(&self, timeout: Duration) {
+        self.monitor.wait_ready(timeout);
+    }
+
+    fn hardware(&mut self) -> Result<&Hardware, String> {
+        if self.hw.is_none() {
+            self.hw = Some(Hardware::open()?);
+        }
+        Ok(self.hw.as_ref().expect("open hardware"))
+    }
+
+    pub fn sample_tachometers(&mut self) -> Option<[u32; 2]> {
+        self.reading = None;
+        self.temps = Temperatures::default();
+        match self.hardware().and_then(Hardware::read_tachometers) {
+            Ok(rpm) => Some(rpm),
+            Err(_) => {
+                self.hw = None;
+                None
+            }
+        }
     }
 
     fn refresh(&mut self) -> Result<Reading, String> {
         self.temps = self.monitor.latest();
-        let result = (|| {
-            if let Some(guard) = self.guard.as_mut() {
-                return guard.read();
-            }
-            if self.hw.is_none() {
-                self.hw = Some(Hardware::open()?)
-            }
-            self.hw.as_ref().unwrap().read()
-        })();
+        let result = match self.guard.as_mut() {
+            Some(guard) => guard.read(),
+            None => self.hardware().and_then(Hardware::read),
+        };
         self.reading = result.as_ref().ok().copied();
         if result.is_err() {
             self.hw = None;
@@ -323,7 +516,7 @@ impl Controller {
         if !was_active || self.applied != target {
             guard.set(target)?;
         } else {
-            guard.ping()?;
+            guard.confirm_cycle();
         }
         self.hw = None; // The guard now owns the single active EC handle.
         self.applied = target;
@@ -335,7 +528,9 @@ impl Controller {
             if matches!(self.control, Control::Automatic) {
                 if self.status == "正在连接本机风扇" || self.status.starts_with("连接失败")
                 {
-                    self.status = if reading.manual {
+                    self.status = if reading.read_only {
+                        "只读监控（当前 BIOS 未验证）".into()
+                    } else if reading.manual {
                         "检测到外部手动控制".into()
                     } else {
                         "固件自动调速".into()
@@ -384,6 +579,9 @@ impl Controller {
 
     fn apply(&mut self, control: Control) -> Result<(), String> {
         let reading = self.refresh()?;
+        if reading.read_only {
+            return Err("当前 BIOS 版本尚未经过调速验证，仅支持只读监控".into());
+        }
         let temperature = self.temps.control_c().ok_or("CPU 或 GPU 温度暂时不可用")?;
         let boosting = self.thermal_boost.update(self.temps, Instant::now());
         let mode = match &control {
@@ -458,12 +656,28 @@ impl Controller {
     }
 
     pub fn automatic(&mut self) -> Result<(), String> {
+        if self.guard.is_none() && self.refresh().is_ok_and(|reading| reading.read_only) {
+            return Err("当前 BIOS 版本尚未经过调速验证，仅支持只读监控".into());
+        }
         let result = self.release();
         self.status = match &result {
             Ok(()) => "已恢复固件自动调速".into(),
             Err(error) => format!("无法确认自动调速：{error}"),
         };
         result
+    }
+
+    pub(crate) fn suspend(&mut self) -> Option<crate::engine::Request> {
+        let active = match &self.control {
+            Control::Automatic => return None,
+            Control::Manual(rpm) => crate::engine::Request::Manual(*rpm),
+            Control::Curve(points) => crate::engine::Request::Curve(points.clone()),
+        };
+        self.status = match self.release() {
+            Ok(()) => "系统休眠中，已暂交固件自动调速".into(),
+            Err(error) => format!("系统休眠前恢复自动失败：{error}"),
+        };
+        Some(active)
     }
 
     fn settings_path() -> Result<PathBuf, String> {
@@ -478,8 +692,24 @@ impl Controller {
         let mutex = NamedMutex::open(r"Local\XiaoXinFanControl_Settings_v1")?;
         let _lock = mutex.lock()?;
         let mut updated = settings.clone();
+        if updated.profiles.is_empty() {
+            updated.ensure_profiles();
+        } else {
+            updated.sync_active_profile();
+        }
         updated.last_mode = Self::load().map_or(Mode::Automatic, |stored| stored.last_mode);
         Self::write_settings(&updated)
+    }
+
+    pub fn select_profile(index: usize) -> Result<Settings, String> {
+        let mutex = NamedMutex::open(r"Local\XiaoXinFanControl_Settings_v1")?;
+        let _lock = mutex.lock()?;
+        let mut settings = Self::load()?;
+        if !settings.select_profile(index) {
+            return Err("所选调速预设不存在".into());
+        }
+        Self::write_settings(&settings)?;
+        Ok(settings)
     }
 
     pub fn record_last_mode(mode: Mode) -> Result<(), String> {
@@ -496,15 +726,13 @@ impl Controller {
     fn write_settings(settings: &Settings) -> Result<(), String> {
         valid_targets(settings.manual)?;
         valid_curve(&settings.curve)?;
-        let path = Self::settings_path()?;
-        fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-        let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
-        let bytes = serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?;
-        let result = fs::write(&temporary, bytes).and_then(|_| fs::rename(&temporary, &path));
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
+        for profile in &settings.profiles {
+            valid_targets(profile.manual)?;
+            valid_curve(&profile.curve)?;
         }
-        result.map_err(|e| format!("保存失败：{e}"))
+        let path = Self::settings_path()?;
+        let bytes = serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?;
+        write_atomic(&path, &bytes).map_err(|e| format!("保存失败：{e}"))
     }
     pub fn load() -> Result<Settings, String> {
         let bytes = match fs::read(Self::settings_path()?) {
@@ -516,6 +744,11 @@ impl Controller {
             serde_json::from_slice(&bytes).map_err(|e| format!("配置格式错误：{e}"))?;
         valid_targets(settings.manual)?;
         migrate_curve(&mut settings.curve)?;
+        for profile in &mut settings.profiles {
+            valid_targets(profile.manual)?;
+            migrate_curve(&mut profile.curve)?;
+        }
+        settings.ensure_profiles();
         Ok(settings)
     }
 }
@@ -599,6 +832,7 @@ mod tests {
             cpu_c: Some(cpu),
             gpu_c: Some(gpu),
             gpu_standby: false,
+            gpu_absent: false,
         };
         let manual = Control::Manual([3500, 3700]);
         let curve = Control::Curve(Settings::default().curve);
@@ -649,6 +883,7 @@ mod tests {
                 cpu_c,
                 gpu_c,
                 gpu_standby,
+                gpu_absent: false,
             };
             let boosting = boost.update(temps, now);
             assert_eq!(manual.target(temps.paired_c(), boosting, applied), applied);
@@ -714,5 +949,84 @@ mod tests {
         assert!(valid_curve(&points).is_err());
         assert!(valid_targets([0, 7300]).is_err());
         assert!(valid_targets([2201, 4000]).is_err());
+    }
+
+    #[test]
+    fn uma_gpu_absent_boost_cools_on_cpu_alone() {
+        let mut boost = ThermalBoost::default();
+        let start = Instant::now();
+        let t = |seconds| start + Duration::from_secs(seconds);
+        let hot = Temperatures {
+            cpu_c: Some(91.0),
+            gpu_c: None,
+            gpu_standby: false,
+            gpu_absent: true,
+        };
+        assert!(boost.update(hot, t(0)));
+        let warm = Temperatures {
+            cpu_c: Some(86.0),
+            ..hot
+        };
+        assert!(boost.update(warm, t(1)));
+        let cool = Temperatures {
+            cpu_c: Some(85.0),
+            ..hot
+        };
+        for sec in 2..22 {
+            assert!(boost.update(cool, t(sec)));
+        }
+        assert!(!boost.update(cool, t(22)));
+    }
+
+    #[test]
+    fn profiles_migrate_legacy_settings_and_detect_unsaved_tuning() {
+        let builtin = Settings::builtin_profiles();
+        assert_eq!(builtin.len(), 3);
+        for profile in &builtin {
+            assert!(valid_targets(profile.manual).is_ok());
+            assert!(valid_curve(&profile.curve).is_ok());
+        }
+
+        // Legacy JSON with customized manual target migrates losslessly as active profile.
+        let raw = r#"{"manual":[4100,4300],"curve":[{"temp":45,"rpm":[2600,2600]},{"temp":80,"rpm":[5600,5800]}]}"#;
+        let mut legacy: Settings = serde_json::from_str(raw).unwrap();
+        legacy.ensure_profiles();
+        assert_eq!(legacy.profiles.len(), 4);
+        assert_eq!(legacy.active_profile, 0);
+        assert_eq!(legacy.manual, [4100, 4300]);
+
+        let saved = legacy.clone();
+        assert!(!legacy.has_unsaved_tuning(&saved));
+
+        // Selecting another profile updates top-level manual/curve and marks dirty.
+        assert!(legacy.select_profile(1));
+        assert_eq!(legacy.manual, builtin[0].manual);
+        assert!(legacy.has_unsaved_tuning(&saved));
+        assert!(!legacy.select_profile(99));
+
+        // Sync writes top-level edits back into active profile.
+        legacy.manual = [3000, 3100];
+        legacy.sync_active_profile();
+        assert_eq!(legacy.profiles[1].manual, [3000, 3100]);
+
+        // resume_on_launch / last_mode alone do not trigger unsaved tuning warning.
+        let mut launch_only = saved.clone();
+        launch_only.resume_on_launch = !saved.resume_on_launch;
+        launch_only.last_mode = Mode::Curve;
+        assert!(!launch_only.has_unsaved_tuning(&saved));
+    }
+
+    #[test]
+    fn write_atomic_creates_and_replaces_file_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "xiaoxin-atomic-test-{}",
+            std::process::id()
+        ));
+        let path = dir.join("settings.json");
+        write_atomic(&path, br#"{"v":1}"#).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), br#"{"v":1}"#);
+        write_atomic(&path, br#"{"v":2}"#).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), br#"{"v":2}"#);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
